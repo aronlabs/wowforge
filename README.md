@@ -1,6 +1,6 @@
 # WoWForge
 
-A fast, lightweight, native Rust World of Warcraft addon manager for Linux (Wayland & X11) — built as a clean drop-in replacement for heavy Electron addon managers.
+A fast, lightweight, native Rust World of Warcraft addon manager for **Linux (Wayland & X11)** and **Windows (10/11)** — built as a clean drop-in replacement for heavy Electron addon managers.
 
 - **~6 MB RAM** background tray daemon (`wowforge-tray`) vs. ~800 MB–1.2 GB for Electron managers
 - **0 MB UI RAM** when the window is closed (`wowforge-ui` runs purely on-demand)
@@ -26,13 +26,19 @@ A fast, lightweight, native Rust World of Warcraft addon manager for Linux (Wayl
 
 | Binary | Role | Footprint |
 |---|---|---|
-| `wowforge-ui` | Native Wayland/X11 GPU desktop app | On-demand (0 MB closed) |
-| `wowforge-tray` | Optional Waybar/SNI system tray update checker | ~6 MB RSS |
-| `wowforge-cli` | Scriptable CLI (`status`, `scan`, `check`, `update`, `search`, `install`, `remove`, `backup-wtf`) | On-demand |
+| `wowforge-ui` / `wowforge-ui.exe` | Native GPU desktop app (Wayland / X11 / Windows) | On-demand (0 MB closed) |
+| `wowforge-tray` / `wowforge-tray.exe` | Optional system tray update checker (SNI / Win32) | ~6–10 MB RSS |
+| `wowforge-cli` / `wowforge-cli.exe` | Scriptable CLI (`status`, `scan`, `check`, `update`, `search`, `install`, `remove`, `backup-wtf`) | On-demand |
 
 ## Installation
 
-### Build from source (Rust 1.80+)
+### Windows (10/11)
+
+1. Download `wowforge-vX.Y.Z-windows-x86_64.zip` from [GitHub Releases](https://github.com/aronlabs/wowforge/releases).
+2. Extract the zip and either double-click `wowforge-ui.exe` directly (portable), **or** run `install-windows.ps1` (right-click → *Run with PowerShell*) to install into `%LOCALAPPDATA%\WoWForge`, create a Start Menu shortcut, add `wowforge-cli` to `PATH`, and start the system tray on sign-in.
+3. WoWForge automatically detects World of Warcraft via the Windows Registry / standard drives and imports existing CurseForge tracking from `%APPDATA%\CurseForge`.
+
+### Linux — Build from source (Rust 1.80+)
 
 ```bash
 git clone https://github.com/aronlabs/wowforge.git
@@ -40,7 +46,7 @@ cd wowforge
 ./install.sh
 ```
 
-The installer builds release binaries, installs them to `~/.local/bin`, installs the desktop launcher (`WoWForge.desktop`), and installs the optional `wowforge-tray.service` user systemd unit.
+The Linux installer builds release binaries, installs them to `~/.local/bin`, installs the desktop launcher (`WoWForge.desktop`), and installs the optional `wowforge-tray.service` user systemd unit. Prebuilt Linux binaries are also attached to every [GitHub Release](https://github.com/aronlabs/wowforge/releases).
 
 ### Setting up CurseForge API access (optional, recommended)
 

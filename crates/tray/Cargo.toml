@@ -10,8 +10,14 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-ksni.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wowforge-core = { path = "../core" }
+
+[target.'cfg(unix)'.dependencies]
+ksni = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.19"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

@@ -144,7 +144,7 @@ pub fn install_zip_to_addons_dir(
             }
             let target = addons_dir.join(folder);
             if target.exists() {
-                std::fs::remove_dir_all(&target).with_context(|| {
+                retry_fs(|| std::fs::remove_dir_all(&target)).with_context(|| {
                     format!("Failed to replace existing addon folder {}", target.display())
                 })?;
             }
@@ -155,7 +155,7 @@ pub fn install_zip_to_addons_dir(
             let src = stage_dir.join(folder);
             let dst = addons_dir.join(folder);
             if src.exists() {
-                std::fs::rename(&src, &dst).with_context(|| {
+                retry_fs(|| std::fs::rename(&src, &dst)).with_context(|| {
                     format!("Failed to move {} -> {}", src.display(), dst.display())
                 })?;
             }
@@ -411,6 +411,25 @@ fn detect_single_wrapper(archive: &mut ZipArchive<File>) -> Result<Option<PathBu
     } else {
         Ok(None)
     }
+}
+
+fn retry_fs<F>(mut f: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match f() {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(80 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap())
 }
 
 fn safe_rel_path(raw: &str) -> Option<PathBuf> {

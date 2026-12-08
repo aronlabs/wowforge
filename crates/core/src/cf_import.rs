@@ -58,12 +58,21 @@ struct CfModule {
 }
 
 pub fn curseforge_instances_path() -> Option<PathBuf> {
-    let p = dirs::config_dir()?.join("CurseForge/agent/GameInstances/AddonGameInstance.json");
-    if p.is_file() {
-        Some(p)
-    } else {
-        None
+    let rel = Path::new("CurseForge")
+        .join("agent")
+        .join("GameInstances")
+        .join("AddonGameInstance.json");
+    let mut candidates = Vec::new();
+    if let Some(cfg) = dirs::config_dir() {
+        candidates.push(cfg.join(&rel));
     }
+    if let Some(local) = dirs::data_local_dir() {
+        candidates.push(local.join(&rel));
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join("curseforge").join("agent").join("GameInstances").join("AddonGameInstance.json"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 pub fn discover_wow_roots_from_curseforge() -> Option<Vec<PathBuf>> {
@@ -73,7 +82,7 @@ pub fn discover_wow_roots_from_curseforge() -> Option<Vec<PathBuf>> {
     let mut roots = Vec::new();
     for inst in instances {
         if let Some(ip) = inst.install_path {
-            let p = PathBuf::from(ip.trim_end_matches('/'));
+            let p = PathBuf::from(ip.trim_end_matches(['/', '\\']));
             if let Some(parent) = p.parent() {
                 if parent.is_dir() {
                     roots.push(parent.to_path_buf());
@@ -102,7 +111,7 @@ pub fn import_from_curseforge() -> BTreeMap<Flavor, Vec<InstalledAddon>> {
             .install_path
             .as_deref()
             .and_then(|p| {
-                Path::new(p.trim_end_matches('/'))
+                Path::new(p.trim_end_matches(['/', '\\']))
                     .file_name()
                     .and_then(|n| n.to_str())
                     .and_then(Flavor::from_dir_name)

@@ -37,6 +37,14 @@ pub struct Config {
     /// Whether we already ran the first-time CurseForge App import.
     #[serde(default)]
     pub imported_curseforge_once: bool,
+
+    /// Dark-mode color palette: "plum" (default), "slate", "crimson", or "emerald".
+    #[serde(default = "default_palette")]
+    pub theme_palette: String,
+}
+
+fn default_palette() -> String {
+    "plum".to_string()
 }
 
 fn default_true() -> bool {
@@ -58,6 +66,7 @@ impl Default for Config {
             tray_notifications: true,
             downloads_dir: None,
             imported_curseforge_once: false,
+            theme_palette: default_palette(),
         }
     }
 }
@@ -142,22 +151,54 @@ impl Config {
     pub fn discover_wow_roots(&mut self) {
         let mut candidates: Vec<PathBuf> = Vec::new();
 
-        // Standard Linux game mount & home locations
-        candidates.push(PathBuf::from("/mnt/games/World of Warcraft"));
-        candidates.push(PathBuf::from(
-            "/mnt/games/Battle.net/drive_c/Games/World of Warcraft",
-        ));
-        candidates.push(PathBuf::from(
-            "/mnt/games/Battle.net/drive_c/Program Files (x86)/World of Warcraft",
-        ));
+        #[cfg(target_os = "windows")]
+        {
+            // Query Windows Registry for Blizzard / Battle.net WoW install path
+            for reg_key in [
+                r"HKLM\SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft",
+                r"HKLM\SOFTWARE\Blizzard Entertainment\World of Warcraft",
+                r"HKCU\SOFTWARE\Blizzard Entertainment\World of Warcraft",
+            ] {
+                if let Some(p) = query_windows_wow_reg(reg_key) {
+                    candidates.push(p);
+                }
+            }
 
-        if let Some(home) = dirs::home_dir() {
-            candidates.push(home.join("Games/World of Warcraft"));
-            candidates.push(
-                home.join("Games/battlenet/drive_c/Program Files (x86)/World of Warcraft"),
-            );
-            candidates.push(home.join("Games/battlenet/drive_c/Games/World of Warcraft"));
-            candidates.push(home.join(".wine/drive_c/Program Files (x86)/World of Warcraft"));
+            // Common Windows drive letters & install folders
+            for drive in ["C", "D", "E", "F", "G"] {
+                candidates.push(PathBuf::from(format!(
+                    r"{drive}:\Program Files (x86)\World of Warcraft"
+                )));
+                candidates.push(PathBuf::from(format!(
+                    r"{drive}:\Program Files\World of Warcraft"
+                )));
+                candidates.push(PathBuf::from(format!(r"{drive}:\Games\World of Warcraft")));
+                candidates.push(PathBuf::from(format!(
+                    r"{drive}:\Battle.net\World of Warcraft"
+                )));
+                candidates.push(PathBuf::from(format!(r"{drive}:\World of Warcraft")));
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Standard Linux game mount & home locations
+            candidates.push(PathBuf::from("/mnt/games/World of Warcraft"));
+            candidates.push(PathBuf::from(
+                "/mnt/games/Battle.net/drive_c/Games/World of Warcraft",
+            ));
+            candidates.push(PathBuf::from(
+                "/mnt/games/Battle.net/drive_c/Program Files (x86)/World of Warcraft",
+            ));
+
+            if let Some(home) = dirs::home_dir() {
+                candidates.push(home.join("Games/World of Warcraft"));
+                candidates.push(
+                    home.join("Games/battlenet/drive_c/Program Files (x86)/World of Warcraft"),
+                );
+                candidates.push(home.join("Games/battlenet/drive_c/Games/World of Warcraft"));
+                candidates.push(home.join(".wine/drive_c/Program Files (x86)/World of Warcraft"));
+            }
         }
 
         // Also check CurseForge's existing AddonGameInstance.json if present
@@ -168,7 +209,7 @@ impl Config {
         let mut canonical_seen: BTreeSet<PathBuf> = BTreeSet::new();
         for existing in &self.wow_roots {
             if let Ok(c) = std::fs::canonicalize(existing) {
-                canonical_seen.insert(c);
+                canonical_seen.insert(strip_verbatim_prefix(c));
             }
         }
 
@@ -176,7 +217,9 @@ impl Config {
             if !has_any_wow_flavor(&cand) {
                 continue;
             }
-            let canon = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+            let canon = std::fs::canonicalize(&cand)
+                .map(strip_verbatim_prefix)
+                .unwrap_or_else(|_| cand.clone());
             if canonical_seen.insert(canon.clone()) {
                 self.wow_roots.push(canon);
             }
@@ -224,4 +267,51 @@ pub fn has_any_wow_flavor(root: &Path) -> bool {
     Flavor::ALL
         .iter()
         .any(|f| root.join(f.dir_name()).join("Interface").is_dir())
+}
+
+/// Remove Windows `\\?\` verbatim prefix returned by `std::fs::canonicalize`.
+pub fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(s) = p.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    p
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_wow_reg(key: &str) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("reg")
+        .args(["query", key, "/v", "InstallPath"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(idx) = line.find("REG_SZ") {
+            let raw = line[idx + 6..].trim().trim_end_matches(['\\', '/']);
+            if raw.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(raw);
+            // InstallPath frequently points to `_retail_`; normalize to the WoW root folder
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(Flavor::from_dir_name)
+                .is_some()
+            {
+                return p.parent().map(|parent| parent.to_path_buf());
+            }
+            return Some(p);
+        }
+    }
+    None
 }

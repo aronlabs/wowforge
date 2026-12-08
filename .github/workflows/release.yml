@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches:
+      - "main"
     tags:
       - "v*"
   workflow_dispatch:
@@ -42,7 +44,7 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace
 
-      - name: Package release archive
+      - name: Package Linux archive
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -54,18 +56,78 @@ jobs:
           cp assets/wowforge.svg "dist/${NAME}/"
           cp README.md LICENSE install.sh "dist/${NAME}/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
-          (cd dist && sha256sum "${NAME}.tar.gz" > SHA256SUMS.txt)
-          ls -lh dist/
+          ls -lh "dist/${NAME}.tar.gz"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/*.tar.gz
+
+  build-windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package Windows archive
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $Name = "wowforge-$env:TAG-windows-x86_64"
+          $OutDir = "dist\$Name"
+          New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+          Copy-Item target\release\wowforge-cli.exe $OutDir\
+          Copy-Item target\release\wowforge-tray.exe $OutDir\
+          Copy-Item target\release\wowforge-ui.exe $OutDir\
+          Copy-Item README.md, LICENSE, install-windows.ps1 $OutDir\
+          Compress-Archive -Path $OutDir -DestinationPath "dist\$Name.zip" -Force
+          Get-Item "dist\$Name.zip" | Format-Table Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/*.zip
+
+  publish-release:
+    needs: [build-linux-x86_64, build-windows-x86_64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum wowforge-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          NAME="wowforge-${TAG}-linux-x86_64"
           gh release create "${TAG}" \
-            "dist/${NAME}.tar.gz" \
-            "dist/SHA256SUMS.txt" \
+            dist/wowforge-*-linux-x86_64.tar.gz \
+            dist/wowforge-*-windows-x86_64.zip \
+            dist/SHA256SUMS.txt \
             --title "WoWForge ${TAG}" \
             --generate-notes

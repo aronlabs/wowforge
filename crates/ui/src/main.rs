@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod theme;
 
 use eframe::egui;
@@ -68,6 +70,7 @@ struct WoWForgeApp {
     flavors: Vec<DetectedFlavor>,
     active_flavor: Flavor,
     active_tab: Tab,
+    active_palette: DarkPalette,
 
     // My Addons state
     search_installed: String,
@@ -91,6 +94,8 @@ struct WoWForgeApp {
     show_gh_token: bool,
     new_wow_root: String,
     tray_running: bool,
+    #[allow(dead_code)]
+    win_autostart: bool,
 
     // Busy / Toast / Modal
     busy_label: Option<String>,
@@ -99,8 +104,11 @@ struct WoWForgeApp {
 }
 
 impl WoWForgeApp {
-    fn new(cc: &eframe::CreationContext<'_>, start_tab: Tab) -> Self {
-        apply_theme(&cc.egui_ctx);
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        start_tab: Tab,
+        palette_override: Option<DarkPalette>,
+    ) -> Self {
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -114,13 +122,13 @@ impl WoWForgeApp {
             state: PersistedState::default(),
             http: reqwest::Client::new(),
         });
-        let flavors = engine.detected_flavors();
-        let active_flavor = flavors
-            .first()
-            .map(|d| d.flavor)
-            .unwrap_or(Flavor::Retail);
+        let active_palette =
+            palette_override.unwrap_or_else(|| DarkPalette::from_id(&engine.config.theme_palette));
+        apply_theme(&cc.egui_ctx, active_palette.colors());
 
-        // Quick local disk scan so counts & .toc metadata are fresh on open
+        let flavors = engine.detected_flavors();
+        let active_flavor = flavors.first().map(|d| d.flavor).unwrap_or(Flavor::Retail);
+
         for d in &flavors {
             let _ = engine.scan_flavor(d.flavor);
         }
@@ -135,6 +143,7 @@ impl WoWForgeApp {
             flavors,
             active_flavor,
             active_tab: start_tab,
+            active_palette,
             search_installed: String::new(),
             addon_filter: AddonFilter::All,
             expanded_addon: None,
@@ -150,16 +159,27 @@ impl WoWForgeApp {
             show_gh_token: false,
             new_wow_root: String::new(),
             tray_running: is_tray_service_active(),
+            win_autostart: is_windows_autostart_enabled(),
             busy_label: None,
             toast: None,
             changelog_modal: None,
         };
 
-        // Trigger a silent background check on startup if state hasn't been checked yet
         if app.state.last_check.is_none() && !app.flavors.is_empty() {
             app.spawn_check_updates(app.active_flavor, cc.egui_ctx.clone());
         }
         app
+    }
+
+    fn pal(&self) -> Palette {
+        self.active_palette.colors()
+    }
+
+    fn set_palette(&mut self, next: DarkPalette, ctx: &egui::Context) {
+        self.active_palette = next;
+        self.config.theme_palette = next.id().to_string();
+        apply_theme(ctx, next.colors());
+        let _ = self.config.save();
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -449,7 +469,6 @@ impl WoWForgeApp {
                 }
             }
         }
-        // Auto-expire toast after 6 seconds
         if let Some((_, _, t)) = &self.toast {
             if t.elapsed().as_secs() >= 6 {
                 self.toast = None;
@@ -481,6 +500,7 @@ impl eframe::App for WoWForgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_bg_events();
         self.handle_dropped_files(ctx);
+        let p = self.pal();
 
         // Left navigation sidebar
         egui::SidePanel::left("sidebar")
@@ -488,20 +508,25 @@ impl eframe::App for WoWForgeApp {
             .exact_width(214.0)
             .frame(
                 egui::Frame::new()
-                    .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
+                    .fill(p.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, p.stroke_subtle))
                     .inner_margin(Margin::same(14)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    paint_brand_mark(ui);
+                    paint_brand_mark(ui, p);
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("WoWForge").size(16.5).strong().color(TEXT_PRIMARY));
+                        ui.label(
+                            RichText::new("WoWForge")
+                                .size(16.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
                         ui.label(
                             RichText::new("Native Addon Manager")
                                 .size(11.0)
-                                .color(TEXT_MUTED),
+                                .color(p.text_muted),
                         );
                     });
                 });
@@ -509,18 +534,34 @@ impl eframe::App for WoWForgeApp {
                 ui.add_space(18.0);
 
                 let total_updates = self.total_updates_count();
-                if nav_item(ui, "My Addons", Some(total_updates), self.active_tab == Tab::Addons, 0)
-                    .clicked()
+                if nav_item(
+                    ui,
+                    p,
+                    "My Addons",
+                    Some(total_updates),
+                    self.active_tab == Tab::Addons,
+                    0,
+                )
+                .clicked()
                 {
                     self.active_tab = Tab::Addons;
                 }
-                if nav_item(ui, "Browse & Install", None, self.active_tab == Tab::Browse, 1).clicked()
+                if nav_item(
+                    ui,
+                    p,
+                    "Browse & Install",
+                    None,
+                    self.active_tab == Tab::Browse,
+                    1,
+                )
+                .clicked()
                 {
                     self.active_tab = Tab::Browse;
                 }
                 let dl_count = self.download_zips.len();
                 if nav_item(
                     ui,
+                    p,
                     "Downloads",
                     if dl_count > 0 { Some(dl_count) } else { None },
                     self.active_tab == Tab::Downloads,
@@ -531,24 +572,52 @@ impl eframe::App for WoWForgeApp {
                     self.active_tab = Tab::Downloads;
                     self.refresh_downloads();
                 }
-                if nav_item(ui, "Settings", None, self.active_tab == Tab::Settings, 3).clicked() {
+                if nav_item(ui, p, "Settings", None, self.active_tab == Tab::Settings, 3).clicked()
+                {
                     self.active_tab = Tab::Settings;
                     self.tray_running = is_tray_service_active();
                 }
 
-                let spacer = (ui.available_height() - 88.0).max(16.0);
+                let spacer = (ui.available_height() - 122.0).max(16.0);
                 ui.add_space(spacer);
+
+                // Quick dark-palette switcher dots right above status card
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Theme").size(11.0).color(p.text_muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for &choice in DarkPalette::ALL.iter().rev() {
+                            let c = choice.colors();
+                            let selected = self.active_palette == choice;
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::click());
+                            ui.painter().circle_filled(r.center(), 6.0, c.primary);
+                            if selected {
+                                ui.painter().circle_stroke(
+                                    r.center(),
+                                    7.5,
+                                    Stroke::new(1.5_f32, p.text_primary),
+                                );
+                            }
+                            if resp.on_hover_text(choice.label()).clicked() {
+                                self.set_palette(choice, ctx);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
                 // Compact status card at bottom of sidebar
                 egui::Frame::new()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(1.0_f32, p.stroke_subtle))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let cf_ok = !self.config.curseforge_api_key.trim().is_empty();
                         ui.horizontal(|ui| {
-                            let col = if cf_ok { ACCENT_GREEN } else { ACCENT_AMBER };
+                            let col = if cf_ok { p.success } else { p.warning };
                             let (dot_r, _) =
                                 ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                             ui.painter().circle_filled(dot_r.center(), 4.0, col);
@@ -560,7 +629,7 @@ impl eframe::App for WoWForgeApp {
                                 })
                                 .size(11.5)
                                 .strong()
-                                .color(if cf_ok { TEXT_PRIMARY } else { ACCENT_AMBER }),
+                                .color(if cf_ok { p.text_primary } else { p.warning }),
                             );
                         });
                         ui.add_space(4.0);
@@ -582,7 +651,7 @@ impl eframe::App for WoWForgeApp {
                                 total_addons
                             ))
                             .size(11.0)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                         );
                         if let Some(ts) = self.state.last_check {
                             ui.label(
@@ -591,35 +660,36 @@ impl eframe::App for WoWForgeApp {
                                     ts.with_timezone(&chrono::Local).format("%H:%M")
                                 ))
                                 .size(10.5)
-                                .color(TEXT_MUTED),
+                                .color(p.text_muted),
                             );
                         }
                     });
             });
 
+        let p = self.pal();
+
         // Main content area
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_BASE).inner_margin(Margin::same(18)))
+            .frame(egui::Frame::new().fill(p.bg_base).inner_margin(Margin::same(18)))
             .show(ctx, |ui| {
-                // Status / Toast banner if active
                 if let Some(ref busy) = self.busy_label {
                     egui::Frame::new()
-                        .fill(ACCENT_BLUE_BG)
-                        .stroke(Stroke::new(1.0_f32, ACCENT_BLUE))
+                        .fill(p.primary_bg)
+                        .stroke(Stroke::new(1.0_f32, p.primary))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new(busy).color(TEXT_PRIMARY).strong());
+                                ui.label(RichText::new(busy).color(p.text_primary).strong());
                             });
                         });
                     ui.add_space(10.0);
                 } else if let Some((ref msg, is_err, _)) = self.toast {
                     let (fg, bg) = if is_err {
-                        (ACCENT_RED, ACCENT_RED_BG)
+                        (p.danger, p.danger_bg)
                     } else {
-                        (ACCENT_GREEN, ACCENT_GREEN_BG)
+                        (p.success, p.success_bg)
                     };
                     egui::Frame::new()
                         .fill(bg)
@@ -653,7 +723,7 @@ impl eframe::App for WoWForgeApp {
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.label(RichText::new(&body).size(12.5).color(TEXT_PRIMARY));
+                        ui.label(RichText::new(&body).size(12.5).color(p.text_primary));
                     });
                 });
             if !open {
@@ -665,9 +735,10 @@ impl eframe::App for WoWForgeApp {
 
 impl WoWForgeApp {
     fn render_flavor_switcher(&mut self, ui: &mut egui::Ui) {
+        let p = self.pal();
         egui::Frame::new()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0_f32, p.stroke_subtle))
             .corner_radius(CornerRadius::same(99))
             .inner_margin(Margin::symmetric(4, 3))
             .show(ui, |ui| {
@@ -694,17 +765,21 @@ impl WoWForgeApp {
                                     .size(12.5)
                                     .strong()
                                     .color(if selected {
-                                        Color32::from_rgb(10, 18, 28)
+                                        p.primary_ink
                                     } else {
-                                        TEXT_SECONDARY
+                                        p.text_secondary
                                     }),
                             )
                             .fill(if selected {
-                                ACCENT_BLUE
+                                p.primary_solid
                             } else {
                                 Color32::TRANSPARENT
                             })
-                            .stroke(Stroke::NONE)
+                            .stroke(if selected {
+                                Stroke::new(1.0_f32, p.primary)
+                            } else {
+                                Stroke::NONE
+                            })
                             .corner_radius(CornerRadius::same(99))
                             .min_size(Vec2::new(0.0, 26.0)),
                         );
@@ -719,9 +794,9 @@ impl WoWForgeApp {
     }
 
     fn render_addons_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = self.pal();
         let busy = self.busy_label.is_some();
 
-        // Header row: Flavor selector left, Check + Update All right
         ui.horizontal(|ui| {
             self.render_flavor_switcher(ui);
 
@@ -744,10 +819,10 @@ impl WoWForgeApp {
                 } else {
                     format!("Update All ({})", direct_ids.len())
                 };
-                if pill_button(ui, &upd_label, true, !busy && !direct_ids.is_empty()).clicked() {
+                if pill_button(ui, p, &upd_label, true, !busy && !direct_ids.is_empty()).clicked() {
                     self.spawn_update_addons(self.active_flavor, direct_ids, ctx.clone());
                 }
-                if pill_button(ui, "Check Updates", false, !busy).clicked() {
+                if pill_button(ui, p, "Check Updates", false, !busy).clicked() {
                     self.spawn_check_updates(self.active_flavor, ctx.clone());
                 }
             });
@@ -755,7 +830,6 @@ impl WoWForgeApp {
 
         ui.add_space(10.0);
 
-        // Search & Filter bar
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search_installed)
@@ -778,12 +852,12 @@ impl WoWForgeApp {
                         RichText::new(label)
                             .size(11.5)
                             .strong()
-                            .color(if active { ACCENT_BLUE } else { TEXT_SECONDARY }),
+                            .color(if active { p.primary } else { p.text_secondary }),
                     )
-                    .fill(if active { ACCENT_BLUE_BG } else { BG_CARD })
+                    .fill(if active { p.primary_bg } else { p.bg_card })
                     .stroke(Stroke::new(
                         1.0_f32,
-                        if active { ACCENT_BLUE } else { STROKE_SUBTLE },
+                        if active { p.primary } else { p.stroke_subtle },
                     ))
                     .corner_radius(CornerRadius::same(99))
                     .min_size(Vec2::new(0.0, 26.0)),
@@ -796,7 +870,6 @@ impl WoWForgeApp {
 
         ui.add_space(10.0);
 
-        // Addon list
         let query_lc = self.search_installed.trim().to_ascii_lowercase();
         let mut addons: Vec<InstalledAddon> = self
             .current_addons()
@@ -823,7 +896,6 @@ impl WoWForgeApp {
             .cloned()
             .collect();
 
-        // Float addons with available updates to the top, then alphabetical
         addons.sort_by(|a, b| {
             b.has_update()
                 .cmp(&a.has_update())
@@ -831,14 +903,14 @@ impl WoWForgeApp {
         });
 
         if addons.is_empty() {
-            card_frame().show(ui, |ui| {
+            card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
                     ui.add_space(20.0);
                     ui.label(
                         RichText::new("No matching addons in this view.")
                             .size(14.0)
-                            .color(TEXT_SECONDARY),
+                            .color(p.text_secondary),
                     );
                     ui.add_space(20.0);
                 });
@@ -846,7 +918,6 @@ impl WoWForgeApp {
             return;
         }
 
-        // Actions deferred until after iterating so we don't fight borrows
         let mut do_update: Option<String> = None;
         let mut do_changelog: Option<InstalledAddon> = None;
         let mut do_set_channel: Option<(String, ReleaseChannel)> = None;
@@ -859,10 +930,9 @@ impl WoWForgeApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for addon in &addons {
-                    compact_card_frame().show(ui, |ui| {
+                    compact_card_frame(p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            // Left: Title, badges, author, version
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -870,46 +940,45 @@ impl WoWForgeApp {
                                             .size(14.0)
                                             .strong()
                                             .color(if addon.ignored {
-                                                TEXT_MUTED
+                                                p.text_muted
                                             } else {
-                                                TEXT_PRIMARY
+                                                p.text_primary
                                             }),
                                     );
 
-                                    // Provider badge
                                     let (p_label, p_fg, p_bg) = match addon
                                         .latest_update
                                         .as_ref()
                                         .map(|u| (u.provider, u.via_fallback))
                                     {
                                         Some((ProviderKind::GitHub, true)) => {
-                                            ("GitHub Fallback", ACCENT_PURPLE, ACCENT_PURPLE_BG)
+                                            ("GitHub Fallback", p.primary, p.primary_bg)
                                         }
                                         Some((ProviderKind::WoWInterface, true)) => {
-                                            ("WoWI Fallback", ACCENT_TEAL, ACCENT_TEAL_BG)
+                                            ("WoWI Fallback", p.teal, p.teal_bg)
                                         }
                                         _ => match addon.provider {
                                             ProviderKind::CurseForge => {
-                                                ("CurseForge", ACCENT_BLUE, ACCENT_BLUE_BG)
+                                                ("CurseForge", p.secondary, p.secondary_bg)
                                             }
                                             ProviderKind::GitHub => {
-                                                ("GitHub", ACCENT_PURPLE, ACCENT_PURPLE_BG)
+                                                ("GitHub", p.primary, p.primary_bg)
                                             }
                                             ProviderKind::WoWInterface => {
-                                                ("WoWI", ACCENT_TEAL, ACCENT_TEAL_BG)
+                                                ("WoWI", p.teal, p.teal_bg)
                                             }
                                             ProviderKind::TukUI => {
-                                                ("TukUI", ACCENT_BLUE, ACCENT_BLUE_BG)
+                                                ("TukUI", p.secondary, p.secondary_bg)
                                             }
                                             ProviderKind::Local => {
-                                                ("Local", TEXT_SECONDARY, BG_CARD_ALT)
+                                                ("Local", p.text_secondary, p.bg_card_alt)
                                             }
                                         },
                                     };
                                     pill_badge(ui, p_label, p_fg, p_bg);
 
                                     if addon.ignored {
-                                        pill_badge(ui, "Ignored", TEXT_MUTED, BG_CARD_ALT);
+                                        pill_badge(ui, "Ignored", p.text_muted, p.bg_card_alt);
                                     } else if addon.allow_cf_distribution == Some(false)
                                         && addon
                                             .latest_update
@@ -917,7 +986,7 @@ impl WoWForgeApp {
                                             .and_then(|u| u.download_url.as_ref())
                                             .is_none()
                                     {
-                                        pill_badge(ui, "CF Opt-Out", ACCENT_AMBER, ACCENT_AMBER_BG);
+                                        pill_badge(ui, "CF Opt-Out", p.warning, p.warning_bg);
                                     }
                                 });
 
@@ -939,11 +1008,11 @@ impl WoWForgeApp {
                                             if addon.folders.len() == 1 { "" } else { "s" }
                                         ))
                                         .size(11.5)
-                                        .color(TEXT_MUTED),
+                                        .color(p.text_muted),
                                     );
-                                    ui.label(RichText::new("·").color(TEXT_MUTED));
+                                    ui.label(RichText::new("·").color(p.text_muted));
                                     ui.label(
-                                        RichText::new(ver).size(11.5).color(TEXT_SECONDARY),
+                                        RichText::new(ver).size(11.5).color(p.text_secondary),
                                     );
                                     if let Some(ref u) = addon.latest_update {
                                         if u.is_newer {
@@ -951,22 +1020,22 @@ impl WoWForgeApp {
                                                 RichText::new(format!("-> {}", u.latest_version))
                                                     .size(11.5)
                                                     .strong()
-                                                    .color(ACCENT_AMBER),
+                                                    .color(p.warning),
                                             );
                                         }
                                     }
                                 });
                             });
 
-                            // Right: Action buttons
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let is_expanded =
                                     self.expanded_addon.as_deref() == Some(addon.id.as_str());
                                 if tinted_pill_button(
                                     ui,
+                                    p,
                                     if is_expanded { "Close" } else { "Options" },
-                                    TEXT_SECONDARY,
-                                    BG_CARD_ALT,
+                                    p.text_secondary,
+                                    p.bg_card_alt,
                                     true,
                                 )
                                 .clicked()
@@ -985,9 +1054,10 @@ impl WoWForgeApp {
                                 if addon.latest_update.is_some() {
                                     if tinted_pill_button(
                                         ui,
+                                        p,
                                         "Notes",
-                                        TEXT_SECONDARY,
-                                        BG_CARD_ALT,
+                                        p.text_secondary,
+                                        p.bg_card_alt,
                                         true,
                                     )
                                     .clicked()
@@ -999,15 +1069,16 @@ impl WoWForgeApp {
                                 if addon.has_update() {
                                     if let Some(ref u) = addon.latest_update {
                                         if u.download_url.is_some() {
-                                            if pill_button(ui, "Update", true, !busy).clicked() {
+                                            if pill_button(ui, p, "Update", true, !busy).clicked() {
                                                 do_update = Some(addon.id.clone());
                                             }
                                         } else if let Some(ref url) = u.manual_download_url {
                                             if tinted_pill_button(
                                                 ui,
+                                                p,
                                                 "Download ↗",
-                                                ACCENT_AMBER,
-                                                ACCENT_AMBER_BG,
+                                                p.warning,
+                                                p.warning_bg,
                                                 true,
                                             )
                                             .clicked()
@@ -1017,12 +1088,11 @@ impl WoWForgeApp {
                                         }
                                     }
                                 } else if addon.latest_update.is_some() && !addon.ignored {
-                                    status_pill(ui, "Up to date", ACCENT_GREEN, ACCENT_GREEN_BG);
+                                    status_pill(ui, "Up to date", p.success, p.success_bg);
                                 }
                             });
                         });
 
-                        // Expanded inline drawer
                         if self.expanded_addon.as_deref() == Some(addon.id.as_str()) {
                             ui.add_space(8.0);
                             ui.separator();
@@ -1032,13 +1102,17 @@ impl WoWForgeApp {
                                 ui.label(
                                     RichText::new(&addon.notes)
                                         .size(12.0)
-                                        .color(TEXT_SECONDARY),
+                                        .color(p.text_secondary),
                                 );
                                 ui.add_space(6.0);
                             }
 
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Release Channel:").size(12.0).color(TEXT_MUTED));
+                                ui.label(
+                                    RichText::new("Release Channel:")
+                                        .size(12.0)
+                                        .color(p.text_muted),
+                                );
                                 for ch in [
                                     ReleaseChannel::Stable,
                                     ReleaseChannel::Beta,
@@ -1047,9 +1121,10 @@ impl WoWForgeApp {
                                     let sel = addon.channel == ch;
                                     if tinted_pill_button(
                                         ui,
+                                        p,
                                         ch.label(),
-                                        if sel { ACCENT_BLUE } else { TEXT_SECONDARY },
-                                        if sel { ACCENT_BLUE_BG } else { BG_CARD_ALT },
+                                        if sel { p.primary } else { p.text_secondary },
+                                        if sel { p.primary_bg } else { p.bg_card_alt },
                                         true,
                                     )
                                     .clicked()
@@ -1059,7 +1134,9 @@ impl WoWForgeApp {
                                 }
 
                                 ui.add_space(12.0);
-                                ui.label(RichText::new("GitHub Repo:").size(12.0).color(TEXT_MUTED));
+                                ui.label(
+                                    RichText::new("GitHub Repo:").size(12.0).color(p.text_muted),
+                                );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.github_edit_buf)
                                         .hint_text("owner/repo")
@@ -1067,9 +1144,10 @@ impl WoWForgeApp {
                                 );
                                 if tinted_pill_button(
                                     ui,
+                                    p,
                                     "Link",
-                                    ACCENT_PURPLE,
-                                    ACCENT_PURPLE_BG,
+                                    p.primary,
+                                    p.primary_bg,
                                     true,
                                 )
                                 .clicked()
@@ -1083,13 +1161,14 @@ impl WoWForgeApp {
                             ui.horizontal(|ui| {
                                 if tinted_pill_button(
                                     ui,
+                                    p,
                                     if addon.ignored {
                                         "Resume Updates"
                                     } else {
                                         "Ignore Updates"
                                     },
-                                    TEXT_SECONDARY,
-                                    BG_CARD_ALT,
+                                    p.text_secondary,
+                                    p.bg_card_alt,
                                     true,
                                 )
                                 .clicked()
@@ -1100,9 +1179,10 @@ impl WoWForgeApp {
                                 if let Some(ref web) = addon.website_url {
                                     if tinted_pill_button(
                                         ui,
+                                        p,
                                         "Open Page ↗",
-                                        ACCENT_BLUE,
-                                        ACCENT_BLUE_BG,
+                                        p.secondary,
+                                        p.secondary_bg,
                                         true,
                                     )
                                     .clicked()
@@ -1116,13 +1196,14 @@ impl WoWForgeApp {
                                         self.confirm_remove_id.as_deref() == Some(addon.id.as_str());
                                     if tinted_pill_button(
                                         ui,
+                                        p,
                                         if confirming {
                                             "Confirm Remove"
                                         } else {
                                             "Remove Addon"
                                         },
-                                        ACCENT_RED,
-                                        ACCENT_RED_BG,
+                                        p.danger,
+                                        p.danger_bg,
                                         true,
                                     )
                                     .clicked()
@@ -1142,7 +1223,6 @@ impl WoWForgeApp {
                 }
             });
 
-        // Apply deferred actions
         if let Some(id) = do_update {
             self.spawn_update_addons(self.active_flavor, vec![id], ctx.clone());
         }
@@ -1204,7 +1284,7 @@ impl WoWForgeApp {
             let _ = open::that(&url);
             if is_dl {
                 self.set_toast(
-                    "Opened CurseForge download page — once saved to ~/Downloads, click Downloads tab to install!",
+                    "Opened CurseForge download page — once saved to Downloads, open the Downloads tab to install!",
                     false,
                 );
             }
@@ -1212,13 +1292,14 @@ impl WoWForgeApp {
     }
 
     fn render_browse_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = self.pal();
         ui.horizontal(|ui| {
             self.render_flavor_switcher(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("Installing into {}", self.active_flavor.label()))
                         .size(12.0)
-                        .color(TEXT_MUTED),
+                        .color(p.text_muted),
                 );
             });
         });
@@ -1227,8 +1308,8 @@ impl WoWForgeApp {
 
         if self.config.curseforge_api_key.trim().is_empty() {
             egui::Frame::new()
-                .fill(ACCENT_AMBER_BG)
-                .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
+                .fill(p.warning_bg)
+                .stroke(Stroke::new(1.0_f32, p.warning))
                 .corner_radius(CornerRadius::same(13))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
@@ -1240,23 +1321,17 @@ impl WoWForgeApp {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "CurseForge API key not set yet — WoWInterface, TukUI, and direct GitHub owner/repo installs work right now. Paste a free key in Settings to unlock CurseForge search.",
+                                        "CurseForge API key not set yet — WoWInterface, TukUI, and direct GitHub owner/repo installs work right now. Paste a free key in Settings to unlock CurseForge lookups.",
                                     )
                                     .size(12.0)
-                                    .color(ACCENT_AMBER),
+                                    .color(p.warning),
                                 )
                                 .wrap(),
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if tinted_pill_button(
-                                ui,
-                                "Open Settings",
-                                ACCENT_AMBER,
-                                BG_CARD,
-                                true,
-                            )
-                            .clicked()
+                            if tinted_pill_button(ui, p, "Open Settings", p.warning, p.bg_card, true)
+                                .clicked()
                             {
                                 self.active_tab = Tab::Settings;
                             }
@@ -1266,7 +1341,6 @@ impl WoWForgeApp {
             ui.add_space(10.0);
         }
 
-        // Search input row
         let mut trigger_search = false;
         ui.horizontal(|ui| {
             let resp = ui.add(
@@ -1278,7 +1352,7 @@ impl WoWForgeApp {
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 trigger_search = true;
             }
-            if pill_button(ui, "Search", true, !self.searching).clicked() {
+            if pill_button(ui, p, "Search", true, !self.searching).clicked() {
                 trigger_search = true;
             }
             if self.searching {
@@ -1295,9 +1369,10 @@ impl WoWForgeApp {
                 let sel = self.browse_source == src;
                 if tinted_pill_button(
                     ui,
+                    p,
                     label,
-                    if sel { ACCENT_BLUE } else { TEXT_SECONDARY },
-                    if sel { ACCENT_BLUE_BG } else { BG_CARD },
+                    if sel { p.primary } else { p.text_secondary },
+                    if sel { p.primary_bg } else { p.bg_card },
                     true,
                 )
                 .clicked()
@@ -1321,20 +1396,20 @@ impl WoWForgeApp {
 
         let results = self.browse_results.clone();
         if results.is_empty() {
-            card_frame().show(ui, |ui| {
+            card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
                     ui.add_space(28.0);
                     ui.label(
-                        RichText::new("Search CurseForge, WoWInterface, TukUI, or paste any GitHub owner/repo above.")
+                        RichText::new("Search CurseForge, WoWInterface, TukUI, or paste cf:<id> / GitHub owner/repo above.")
                             .size(13.5)
-                            .color(TEXT_SECONDARY),
+                            .color(p.text_secondary),
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Example: moody/dejunk  ·  ollidiemaus/AutoPotion  ·  elvui")
+                        RichText::new("Example: cf:2382  ·  moody/dejunk  ·  ollidiemaus/AutoPotion  ·  elvui")
                             .size(12.0)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     );
                     ui.add_space(28.0);
                 });
@@ -1350,7 +1425,7 @@ impl WoWForgeApp {
             .show(ui, |ui| {
                 for item in &results {
                     let already = installed_ids.contains(&item.external_id);
-                    compact_card_frame().show(ui, |ui| {
+                    compact_card_frame(p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
@@ -1359,24 +1434,24 @@ impl WoWForgeApp {
                                         RichText::new(&item.name)
                                             .size(14.0)
                                             .strong()
-                                            .color(TEXT_PRIMARY),
+                                            .color(p.text_primary),
                                     );
                                     let (fg, bg) = match item.provider {
-                                        ProviderKind::CurseForge => (ACCENT_BLUE, ACCENT_BLUE_BG),
-                                        ProviderKind::GitHub => (ACCENT_PURPLE, ACCENT_PURPLE_BG),
-                                        ProviderKind::WoWInterface => (ACCENT_TEAL, ACCENT_TEAL_BG),
-                                        ProviderKind::TukUI => (ACCENT_BLUE, ACCENT_BLUE_BG),
-                                        ProviderKind::Local => (TEXT_SECONDARY, BG_CARD_ALT),
+                                        ProviderKind::CurseForge => (p.secondary, p.secondary_bg),
+                                        ProviderKind::GitHub => (p.primary, p.primary_bg),
+                                        ProviderKind::WoWInterface => (p.teal, p.teal_bg),
+                                        ProviderKind::TukUI => (p.secondary, p.secondary_bg),
+                                        ProviderKind::Local => (p.text_secondary, p.bg_card_alt),
                                     };
                                     pill_badge(ui, item.provider.label(), fg, bg);
                                     if !item.allow_distribution && item.github_repo.is_none() {
-                                        pill_badge(ui, "CF Opt-Out", ACCENT_AMBER, ACCENT_AMBER_BG);
+                                        pill_badge(ui, "CF Opt-Out", p.warning, p.warning_bg);
                                     }
                                 });
                                 ui.label(
                                     RichText::new(&item.summary)
                                         .size(12.0)
-                                        .color(TEXT_SECONDARY),
+                                        .color(p.text_secondary),
                                 );
                                 ui.label(
                                     RichText::new(format!(
@@ -1386,26 +1461,27 @@ impl WoWForgeApp {
                                         format_downloads(item.download_count)
                                     ))
                                     .size(11.0)
-                                    .color(TEXT_MUTED),
+                                    .color(p.text_muted),
                                 );
                             });
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if already {
-                                    status_pill(ui, "Installed", ACCENT_GREEN, ACCENT_GREEN_BG);
+                                    status_pill(ui, "Installed", p.success, p.success_bg);
                                 } else if item.allow_distribution
                                     || item.github_repo.is_some()
                                     || item.provider != ProviderKind::CurseForge
                                 {
-                                    if pill_button(ui, "Install", true, !busy).clicked() {
+                                    if pill_button(ui, p, "Install", true, !busy).clicked() {
                                         to_install = Some(item.clone());
                                     }
                                 } else if let Some(ref web) = item.website_url {
                                     if tinted_pill_button(
                                         ui,
+                                        p,
                                         "Open CF ↗",
-                                        ACCENT_AMBER,
-                                        ACCENT_AMBER_BG,
+                                        p.warning,
+                                        p.warning_bg,
                                         true,
                                     )
                                     .clicked()
@@ -1426,10 +1502,11 @@ impl WoWForgeApp {
     }
 
     fn render_downloads_tab(&mut self, ui: &mut egui::Ui) {
+        let p = self.pal();
         ui.horizontal(|ui| {
             self.render_flavor_switcher(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pill_button(ui, "Refresh Downloads", false, true).clicked() {
+                if pill_button(ui, p, "Refresh Downloads", false, true).clicked() {
                     self.refresh_downloads();
                 }
             });
@@ -1437,13 +1514,13 @@ impl WoWForgeApp {
 
         ui.add_space(10.0);
 
-        card_frame().show(ui, |ui| {
+        card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Drop-In & CurseForge Opt-Out Installer")
                     .size(14.5)
                     .strong()
-                    .color(TEXT_PRIMARY),
+                    .color(p.text_primary),
             );
             ui.add_space(4.0);
             ui.label(
@@ -1453,21 +1530,27 @@ impl WoWForgeApp {
                     self.active_flavor.label()
                 ))
                 .size(12.0)
-                .color(TEXT_SECONDARY),
+                .color(p.text_secondary),
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.manual_zip_path)
-                        .hint_text("/path/to/Addon-1.2.3.zip")
+                        .hint_text("Path to Addon-1.2.3.zip")
                         .desired_width(420.0)
                         .margin(Margin::symmetric(10, 6)),
                 );
-                if pill_button(ui, "Install Zip", true, !self.manual_zip_path.trim().is_empty())
-                    .clicked()
+                if pill_button(
+                    ui,
+                    p,
+                    "Install Zip",
+                    true,
+                    !self.manual_zip_path.trim().is_empty(),
+                )
+                .clicked()
                 {
-                    let p = PathBuf::from(self.manual_zip_path.trim());
-                    self.install_local_zip_now(p, None);
+                    let path = PathBuf::from(self.manual_zip_path.trim());
+                    self.install_local_zip_now(path, None);
                     self.manual_zip_path.clear();
                 }
             });
@@ -1477,14 +1560,14 @@ impl WoWForgeApp {
 
         let zips = self.download_zips.clone();
         if zips.is_empty() {
-            card_frame().show(ui, |ui| {
+            card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
                     ui.add_space(20.0);
                     ui.label(
                         RichText::new("No WoW addon .zip files currently found in Downloads.")
                             .size(13.0)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     );
                     ui.add_space(20.0);
                 });
@@ -1497,7 +1580,7 @@ impl WoWForgeApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for z in &zips {
-                    compact_card_frame().show(ui, |ui| {
+                    compact_card_frame(p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
@@ -1506,14 +1589,14 @@ impl WoWForgeApp {
                                         RichText::new(&z.file_name)
                                             .size(13.5)
                                             .strong()
-                                            .color(TEXT_PRIMARY),
+                                            .color(p.text_primary),
                                     );
                                     if let Some(ref mname) = z.matched_addon_name {
                                         pill_badge(
                                             ui,
                                             &format!("Matches: {mname}"),
-                                            ACCENT_GREEN,
-                                            ACCENT_GREEN_BG,
+                                            p.success,
+                                            p.success_bg,
                                         );
                                     }
                                 });
@@ -1524,7 +1607,7 @@ impl WoWForgeApp {
                                         z.size_bytes as f64 / 1024.0
                                     ))
                                     .size(11.5)
-                                    .color(TEXT_MUTED),
+                                    .color(p.text_muted),
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1533,8 +1616,9 @@ impl WoWForgeApp {
                                 } else {
                                     format!("Install to {}", self.active_flavor.label())
                                 };
-                                if pill_button(ui, &label, true, true).clicked() {
-                                    install_req = Some((z.path.clone(), z.matched_addon_id.clone()));
+                                if pill_button(ui, p, &label, true, true).clicked() {
+                                    install_req =
+                                        Some((z.path.clone(), z.matched_addon_id.clone()));
                                 }
                             });
                         });
@@ -1549,25 +1633,62 @@ impl WoWForgeApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = self.pal();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // 0. Appearance (Dark Mode Palettes)
+                card_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Appearance")
+                                .size(15.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        pill_badge(ui, "Dark Mode", p.primary, p.primary_bg);
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Pick your dark accent palette — applies immediately and saves automatically.",
+                        )
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(10.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                        for &choice in DarkPalette::ALL {
+                            let selected = self.active_palette == choice;
+                            if palette_swatch_button(ui, p, choice, selected).clicked() {
+                                self.set_palette(choice, ctx);
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+
                 // 1. API Keys & Providers
-                card_frame().show(ui, |ui| {
+                card_frame(p).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new("API Keys & Fallback Providers")
                             .size(15.0)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(p.text_primary),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(
-                            "Keys are stored locally in ~/.config/wowforge/config.toml and never leave your machine except to authenticate API requests.",
-                        )
+                        RichText::new(format!(
+                            "Keys are stored locally in {} and never leave your machine except to authenticate API requests.",
+                            Config::config_path().display()
+                        ))
                         .size(12.0)
-                        .color(TEXT_MUTED),
+                        .color(p.text_muted),
                     );
                     ui.add_space(10.0);
 
@@ -1575,7 +1696,7 @@ impl WoWForgeApp {
                         ui.label(
                             RichText::new("CurseForge API Key:")
                                 .size(12.5)
-                                .color(TEXT_SECONDARY),
+                                .color(p.text_secondary),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.config.curseforge_api_key)
@@ -1586,9 +1707,10 @@ impl WoWForgeApp {
                         );
                         if tinted_pill_button(
                             ui,
+                            p,
                             if self.show_cf_key { "Hide" } else { "Show" },
-                            TEXT_SECONDARY,
-                            BG_CARD_ALT,
+                            p.text_secondary,
+                            p.bg_card_alt,
                             true,
                         )
                         .clicked()
@@ -1597,6 +1719,7 @@ impl WoWForgeApp {
                         }
                         if pill_button(
                             ui,
+                            p,
                             "Save & Test",
                             true,
                             self.busy_label.is_none()
@@ -1609,9 +1732,10 @@ impl WoWForgeApp {
                         }
                         if tinted_pill_button(
                             ui,
+                            p,
                             "Get Key ↗",
-                            ACCENT_BLUE,
-                            ACCENT_BLUE_BG,
+                            p.secondary,
+                            p.secondary_bg,
                             true,
                         )
                         .clicked()
@@ -1625,7 +1749,7 @@ impl WoWForgeApp {
                         ui.label(
                             RichText::new("GitHub Token (opt.):")
                                 .size(12.5)
-                                .color(TEXT_SECONDARY),
+                                .color(p.text_secondary),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.config.github_token)
@@ -1636,16 +1760,17 @@ impl WoWForgeApp {
                         );
                         if tinted_pill_button(
                             ui,
+                            p,
                             if self.show_gh_token { "Hide" } else { "Show" },
-                            TEXT_SECONDARY,
-                            BG_CARD_ALT,
+                            p.text_secondary,
+                            p.bg_card_alt,
                             true,
                         )
                         .clicked()
                         {
                             self.show_gh_token = !self.show_gh_token;
                         }
-                        if pill_button(ui, "Save", false, true).clicked() {
+                        if pill_button(ui, p, "Save", false, true).clicked() {
                             self.save_config_and_state();
                             self.set_toast("Saved GitHub token", false);
                         }
@@ -1653,7 +1778,8 @@ impl WoWForgeApp {
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if capsule_toggle(ui, &mut self.config.enable_fallback_sources).changed() {
+                        if capsule_toggle(ui, p, &mut self.config.enable_fallback_sources).changed()
+                        {
                             self.save_config_and_state();
                         }
                         ui.label(
@@ -1661,7 +1787,7 @@ impl WoWForgeApp {
                                 "Automatically resolve CurseForge opt-out addons via GitHub Releases & WoWInterface",
                             )
                             .size(12.5)
-                            .color(TEXT_PRIMARY),
+                            .color(p.text_primary),
                         );
                     });
                 });
@@ -1669,23 +1795,23 @@ impl WoWForgeApp {
                 ui.add_space(12.0);
 
                 // 2. WoW Installations & Migration
-                card_frame().show(ui, |ui| {
+                card_frame(p).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new("World of Warcraft Installations")
                             .size(15.0)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(p.text_primary),
                     );
                     ui.add_space(8.0);
 
                     for d in &self.flavors {
                         ui.horizontal(|ui| {
-                            pill_badge(ui, d.flavor.label(), ACCENT_BLUE, ACCENT_BLUE_BG);
+                            pill_badge(ui, d.flavor.label(), p.secondary, p.secondary_bg);
                             ui.label(
                                 RichText::new(d.addons_dir.display().to_string())
                                     .size(12.0)
-                                    .color(TEXT_SECONDARY),
+                                    .color(p.text_secondary),
                             );
                         });
                     }
@@ -1698,12 +1824,18 @@ impl WoWForgeApp {
                                 .desired_width(360.0)
                                 .margin(Margin::symmetric(10, 6)),
                         );
-                        if pill_button(ui, "Add Path", false, !self.new_wow_root.trim().is_empty())
-                            .clicked()
+                        if pill_button(
+                            ui,
+                            p,
+                            "Add Path",
+                            false,
+                            !self.new_wow_root.trim().is_empty(),
+                        )
+                        .clicked()
                         {
-                            let p = PathBuf::from(self.new_wow_root.trim());
-                            if p.is_dir() {
-                                self.config.wow_roots.push(p);
+                            let path = PathBuf::from(self.new_wow_root.trim());
+                            if path.is_dir() {
+                                self.config.wow_roots.push(path);
                                 self.flavors = self.config.detect_flavors();
                                 self.save_config_and_state();
                                 self.new_wow_root.clear();
@@ -1716,7 +1848,7 @@ impl WoWForgeApp {
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if pill_button(ui, "Re-scan Disk", false, true).clicked() {
+                        if pill_button(ui, p, "Re-scan Disk", false, true).clicked() {
                             if let Ok(mut engine) = WoWForgeEngine::load() {
                                 for d in engine.detected_flavors() {
                                     let _ = engine.scan_flavor(d.flavor);
@@ -1726,12 +1858,11 @@ impl WoWForgeApp {
                                 self.set_toast("Re-scanned AddOns folders on disk", false);
                             }
                         }
-                        if pill_button(ui, "Import from CurseForge App", false, true).clicked() {
-                            match WoWForgeEngine::load()
-                                .and_then(|mut e| {
-                                    let n = e.import_curseforge_instances()?;
-                                    Ok((n, e.state))
-                                }) {
+                        if pill_button(ui, p, "Import from CurseForge App", false, true).clicked() {
+                            match WoWForgeEngine::load().and_then(|mut e| {
+                                let n = e.import_curseforge_instances()?;
+                                Ok((n, e.state))
+                            }) {
                                 Ok((n, st)) => {
                                     self.state = st;
                                     self.set_toast(
@@ -1744,9 +1875,10 @@ impl WoWForgeApp {
                         }
                         if tinted_pill_button(
                             ui,
+                            p,
                             &format!("Backup {} WTF/", self.active_flavor.label()),
-                            ACCENT_GREEN,
-                            ACCENT_GREEN_BG,
+                            p.success,
+                            p.success_bg,
                             true,
                         )
                         .clicked()
@@ -1754,8 +1886,8 @@ impl WoWForgeApp {
                             match WoWForgeEngine::load()
                                 .and_then(|e| e.backup_wtf(self.active_flavor))
                             {
-                                Ok(p) => self.set_toast(
-                                    format!("Saved WTF backup: {}", p.display()),
+                                Ok(path) => self.set_toast(
+                                    format!("Saved WTF backup: {}", path.display()),
                                     false,
                                 ),
                                 Err(e) => self.set_toast(format!("Backup failed: {e}"), true),
@@ -1767,19 +1899,19 @@ impl WoWForgeApp {
                 ui.add_space(12.0);
 
                 // 3. Background Tray Daemon
-                card_frame().show(ui, |ui| {
+                card_frame(p).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Background System Tray")
                                 .size(15.0)
                                 .strong()
-                                .color(TEXT_PRIMARY),
+                                .color(p.text_primary),
                         );
                         if self.tray_running {
-                            pill_badge(ui, "Running (~6 MB)", ACCENT_GREEN, ACCENT_GREEN_BG);
+                            pill_badge(ui, "Running (~10 MB)", p.success, p.success_bg);
                         } else {
-                            pill_badge(ui, "Stopped (0 MB)", TEXT_MUTED, BG_CARD_ALT);
+                            pill_badge(ui, "Stopped (0 MB)", p.text_muted, p.bg_card_alt);
                         }
                     });
                     ui.add_space(8.0);
@@ -1788,15 +1920,16 @@ impl WoWForgeApp {
                         ui.label(
                             RichText::new("Check Interval:")
                                 .size(12.5)
-                                .color(TEXT_SECONDARY),
+                                .color(p.text_secondary),
                         );
                         for (mins, label) in [(30, "30m"), (60, "60m"), (120, "2h"), (240, "4h")] {
                             let sel = self.config.tray_check_interval_mins == mins;
                             if tinted_pill_button(
                                 ui,
+                                p,
                                 label,
-                                if sel { ACCENT_BLUE } else { TEXT_SECONDARY },
-                                if sel { ACCENT_BLUE_BG } else { BG_CARD_ALT },
+                                if sel { p.primary } else { p.text_secondary },
+                                if sel { p.primary_bg } else { p.bg_card_alt },
                                 true,
                             )
                             .clicked()
@@ -1809,20 +1942,36 @@ impl WoWForgeApp {
 
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if capsule_toggle(ui, &mut self.config.tray_notifications).changed() {
+                        if capsule_toggle(ui, p, &mut self.config.tray_notifications).changed() {
                             self.save_config_and_state();
                         }
                         ui.label(
                             RichText::new("Send desktop notifications when updates are found")
                                 .size(12.5)
-                                .color(TEXT_PRIMARY),
+                                .color(p.text_primary),
                         );
                     });
+
+                    #[cfg(target_os = "windows")]
+                    {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if capsule_toggle(ui, p, &mut self.win_autostart).changed() {
+                                set_windows_autostart(self.win_autostart);
+                            }
+                            ui.label(
+                                RichText::new("Start WoWForge Tray automatically on Windows sign-in")
+                                    .size(12.5)
+                                    .color(p.text_primary),
+                            );
+                        });
+                    }
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if pill_button(
                             ui,
+                            p,
                             if self.tray_running {
                                 "Stop Tray Service"
                             } else {
@@ -1833,10 +1982,7 @@ impl WoWForgeApp {
                         )
                         .clicked()
                         {
-                            let action = if self.tray_running { "stop" } else { "start" };
-                            let _ = Command::new("systemctl")
-                                .args(["--user", action, "wowforge-tray.service"])
-                                .status();
+                            toggle_tray_service(self.tray_running);
                             self.tray_running = is_tray_service_active();
                         }
                     });
@@ -1846,11 +1992,174 @@ impl WoWForgeApp {
 }
 
 fn is_tray_service_active() -> bool {
-    Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", "wowforge-tray.service"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    #[cfg(unix)]
+    {
+        Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "wowforge-tray.service"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq wowforge-tray.exe", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .to_ascii_lowercase()
+                    .contains("wowforge-tray.exe")
+            })
+            .unwrap_or(false)
+    }
+}
+
+fn toggle_tray_service(currently_running: bool) {
+    #[cfg(unix)]
+    {
+        let action = if currently_running { "stop" } else { "start" };
+        let _ = Command::new("systemctl")
+            .args(["--user", action, "wowforge-tray.service"])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if currently_running {
+            let _ = Command::new("taskkill")
+                .args(["/IM", "wowforge-tray.exe", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        } else {
+            let exe = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("wowforge-tray.exe")))
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "wowforge-tray.exe".into());
+            let _ = Command::new(exe).spawn();
+        }
+    }
+}
+
+fn is_windows_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "WoWForgeTray",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_windows_autostart(enable: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if enable {
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("wowforge-tray.exe")))
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "wowforge-tray.exe".into());
+        let _ = Command::new("reg")
+            .args([
+                "add",
+                key,
+                "/v",
+                "WoWForgeTray",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &format!("\"{exe}\""),
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    } else {
+        let _ = Command::new("reg")
+            .args(["delete", key, "/v", "WoWForgeTray", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+fn build_window_icon() -> egui::IconData {
+    const W: usize = 64;
+    const H: usize = 64;
+    let mut rgba = vec![0u8; W * H * 4];
+    for y in 0..H {
+        for x in 0..W {
+            let idx = (y * W + x) * 4;
+            let fx = x as f32 - 31.5;
+            let fy = y as f32 - 31.5;
+            let qx = fx.abs() - 16.0;
+            let qy = fy.abs() - 16.0;
+            let dist = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - 12.0;
+            if dist <= 0.5 {
+                let alpha = ((0.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
+                let (r, g, b) = if dist > -3.0 {
+                    (180u8, 142u8, 232u8) // Obsidian Plum border
+                } else {
+                    (23u8, 20u8, 33u8)
+                };
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = alpha;
+            }
+        }
+    }
+    let draw_seg = |buf: &mut [u8], x0: f32, y0: f32, x1: f32, y1: f32| {
+        for s in 0..=80 {
+            let t = s as f32 / 80.0;
+            let px = x0 + (x1 - x0) * t;
+            let py = y0 + (y1 - y0) * t;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let ix = px.round() as i32 + dx;
+                    let iy = py.round() as i32 + dy;
+                    if ix >= 0 && ix < W as i32 && iy >= 0 && iy < H as i32 {
+                        if (ix as f32 - px).hypot(iy as f32 - py) <= 2.3 {
+                            let idx = (iy as usize * W + ix as usize) * 4;
+                            buf[idx] = 243;
+                            buf[idx + 1] = 240;
+                            buf[idx + 2] = 249;
+                            buf[idx + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    draw_seg(&mut rgba, 16.0, 20.0, 24.0, 44.0);
+    draw_seg(&mut rgba, 24.0, 44.0, 32.0, 28.0);
+    draw_seg(&mut rgba, 32.0, 28.0, 40.0, 44.0);
+    draw_seg(&mut rgba, 40.0, 44.0, 48.0, 20.0);
+
+    egui::IconData {
+        rgba,
+        width: W as u32,
+        height: H as u32,
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -1865,9 +2174,15 @@ fn main() -> eframe::Result<()> {
         })
         .unwrap_or(Tab::Addons);
 
+    let palette_override = std::env::args().skip(1).find_map(|arg| {
+        arg.strip_prefix("--palette=")
+            .map(DarkPalette::from_id)
+    });
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("WoWForge")
+            .with_icon(Arc::new(build_window_icon()))
             .with_inner_size([1120.0, 740.0])
             .with_min_inner_size([880.0, 560.0])
             .with_drag_and_drop(true),
@@ -1877,6 +2192,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "WoWForge",
         options,
-        Box::new(move |cc| Ok(Box::new(WoWForgeApp::new(cc, start_tab)))),
+        Box::new(move |cc| Ok(Box::new(WoWForgeApp::new(cc, start_tab, palette_override)))),
     )
 }
