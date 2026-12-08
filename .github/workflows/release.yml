@@ -102,7 +102,7 @@ jobs:
           path: dist/*.zip
 
   build-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     continue-on-error: true
     steps:
       - name: Checkout
