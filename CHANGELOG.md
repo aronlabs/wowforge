@@ -2,6 +2,18 @@
 
 > **Early-stage notice:** WoWForge is still very early and built/maintained in my free time — please do not expect constant updates.
 
+## v0.2.5 — 2026-12-08
+
+### Added
+- **Per-addon Version History & Rollback (`Versions` modal):**
+  - Open **Options → Versions** on any addon in **My Addons** (or run `wowforge-cli versions "<addon>" --flavor <flavor>`) to browse up to 25 recent releases from CurseForge or GitHub Releases with dates, release channels (`Stable`/`Beta`/`Alpha`), and 1-click **Install** / **Revert** (or browser download link for CurseForge opt-out releases).
+  - Includes a **Set addon to Manual Only after installing a specific version** toggle (on by default) so rollbacks aren't overwritten by auto-update.
+
+### Fixed
+- **Flavor-smart `Downloads` matching:** Inspects `.toc` `## Interface:` headers and flavor suffixes inside downloaded `.zip` files and matches across all installed WoW flavors. Defaults to `Matching <ActiveFlavor>` (with an `All Flavors` toggle) and targets the correct flavor (`Update in Forever`) so Forever-only archives never offer to install into Retail.
+
+---
+
 ## v0.2.0 — 2026-12-08
 
 ### Added
