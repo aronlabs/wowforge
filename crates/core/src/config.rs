@@ -67,6 +67,11 @@ pub struct Config {
     /// Per-flavor installed WoW version for which the user chose to silence patch-mismatch warnings.
     #[serde(default)]
     pub ignored_mismatch_versions: BTreeMap<Flavor, String>,
+
+    /// Automatically start the background system tray (`wowforge-tray`) when opening `wowforge-ui`
+    /// if the tray is not already running.
+    #[serde(default = "default_true")]
+    pub auto_start_tray_with_ui: bool,
 }
 
 fn default_palette() -> String {
@@ -99,6 +104,7 @@ impl Default for Config {
             enable_companion_addon: false,
             warn_game_version_mismatch: true,
             ignored_mismatch_versions: BTreeMap::new(),
+            auto_start_tray_with_ui: true,
         }
     }
 }

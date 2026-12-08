@@ -2,6 +2,20 @@
 
 > **Early-stage notice:** WoWForge is still very early and built/maintained in my free time — please do not expect constant updates.
 
+## v0.4.1 — 2026-12-08
+
+### Fixed
+- **Prevent Hyprland / Wayland "Application Not Responding" (ANR) dialogs:**
+  - Moved the single-instance heartbeat and `curseforge://` URI queue watcher off the UI repaint loop onto a background Tokio task so `wowforge-ui` performs **0 GPU repaints while idle**.
+  - Disabled EGL VSync blocking on Linux (`vsync: false` — Wayland compositors already handle tear-free presentation) so occluded/inactive-workspace windows never stall `eglSwapBuffers` on NVIDIA + Wayland.
+  - Offloaded synchronous disk & service actions (`Backup WTF/`, `Restore WTF`, `Re-scan Disk`, `Import from CurseForge App`, `Scan/Clean Orphaned SavedVariables`, `Install Zip`, `Refresh Downloads`, `Remove Addon` / bulk remove, and tray service checks/toggles) onto background threads so the UI event loop stays instant.
+  - Set Wayland `app_id` to `"WoWForge"` so compositors like Hyprland match `class: "WoWForge"` and `WoWForge.desktop` cleanly.
+
+### Added
+- **Auto-start system tray with UI:** Launching `wowforge-ui` now automatically starts `wowforge-tray` if it was previously stopped (configurable via **Settings → Start system tray automatically when opening WoWForge**).
+
+---
+
 ## v0.4.0 — 2026-12-08
 
 > **Upstream credit:** The Battle.net `product.db` schema, BigWigs `release.json` parsing, patch-version mismatch guard, flavor-aware `.toc` / `X-Part-Of` rules, Raider.IO client detection, per-provider circuit breaker, author funding links, and generated in-game companion addon design are Rust ports of features authored by [@jliddev](https://github.com/jliddev) and WowUp LLC in [WowUp](https://github.com/WowUp/WowUp) (GPL-3.0).
