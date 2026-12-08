@@ -12,8 +12,8 @@ use std::sync::Arc;
 use theme::*;
 use wowforge_core::config::Config;
 use wowforge_core::model::{
-    DetectedFlavor, Flavor, InstalledAddon, LocalZipCandidate, PersistedState, ProviderKind,
-    ReleaseChannel, SearchResult,
+    AddonVersionEntry, DetectedFlavor, Flavor, InstalledAddon, LocalZipCandidate, PersistedState,
+    ProviderKind, ReleaseChannel, SearchResult,
 };
 use wowforge_core::providers::curseforge::CurseForgeClient;
 use wowforge_core::self_update::{self, AppReleaseInfo};
@@ -58,6 +58,12 @@ enum BgEvent {
         title: String,
         body: String,
     },
+    VersionsLoaded {
+        flavor: Flavor,
+        addon_id: String,
+        addon_name: String,
+        res: Result<Vec<AddonVersionEntry>, String>,
+    },
     KeyTested(Result<String, String>),
     AppUpdateChecked {
         res: Result<AppReleaseInfo, String>,
@@ -95,6 +101,11 @@ struct WoWForgeApp {
     // Downloads state
     download_zips: Vec<LocalZipCandidate>,
     manual_zip_path: String,
+    show_all_downloads: bool,
+
+    // Version history modal state
+    versions_modal: Option<(Flavor, String, String, Vec<AddonVersionEntry>)>,
+    pin_on_rollback: bool,
 
     // Settings state
     show_cf_key: bool,
@@ -164,6 +175,9 @@ impl WoWForgeApp {
             searching: false,
             download_zips: downloads,
             manual_zip_path: String::new(),
+            show_all_downloads: false,
+            versions_modal: None,
+            pin_on_rollback: true,
             show_cf_key: false,
             show_gh_token: false,
             new_wow_root: String::new(),
@@ -425,6 +439,68 @@ impl WoWForgeApp {
         });
     }
 
+    fn spawn_load_versions(&mut self, flavor: Flavor, addon: InstalledAddon, ctx: egui::Context) {
+        let addon_id = addon.id.clone();
+        let addon_name = addon.name.clone();
+        self.busy_label = Some(format!("Loading versions for {addon_name}…"));
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = async {
+                let engine = WoWForgeEngine::load()?;
+                engine.list_addon_versions(flavor, &addon).await
+            }
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::VersionsLoaded {
+                flavor,
+                addon_id,
+                addon_name,
+                res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_install_version(
+        &mut self,
+        flavor: Flavor,
+        addon_id: String,
+        entry: AddonVersionEntry,
+        pin_manual: bool,
+        ctx: egui::Context,
+    ) {
+        self.busy_label = Some(format!("Installing {}…", entry.version));
+        self.versions_modal = None;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = async {
+                let mut engine = WoWForgeEngine::load()?;
+                let msg = engine
+                    .install_addon_version(flavor, &addon_id, &entry, pin_manual)
+                    .await?;
+                let flavors = engine.detected_flavors();
+                let downloads = engine.scan_downloads(flavor);
+                Ok::<_, anyhow::Error>((engine.config, engine.state, flavors, downloads, msg))
+            }
+            .await;
+            match res {
+                Ok((config, state, flavors, downloads, msg)) => {
+                    let _ = tx.send(BgEvent::StateReloaded {
+                        config,
+                        state,
+                        flavors,
+                        downloads,
+                        toast: Some((msg, false)),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::Toast(format!("Version install failed: {e}"), true));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
     fn spawn_test_cf_key(&mut self, ctx: egui::Context) {
         let key = self.config.curseforge_api_key.trim().to_string();
         let tx = self.tx.clone();
@@ -500,25 +576,48 @@ impl WoWForgeApp {
     }
 
     fn refresh_downloads(&mut self) {
-        let installed = self.current_addons();
         let dir = self.config.effective_downloads_dir();
-        self.download_zips = wowforge_core::installer::scan_downloads_for_addon_zips(&dir, installed);
+        self.download_zips = wowforge_core::installer::scan_downloads_for_addon_zips(
+            &dir,
+            &self.state.flavors,
+            self.active_flavor,
+        );
     }
 
-    fn install_local_zip_now(&mut self, path: PathBuf, target_id: Option<String>) {
+    fn install_local_zip_now(
+        &mut self,
+        flavor: Flavor,
+        path: PathBuf,
+        target_id: Option<String>,
+    ) {
         match WoWForgeEngine::load() {
             Ok(mut engine) => {
-                match engine.install_local_zip(self.active_flavor, &path, target_id.as_deref()) {
+                match engine.install_local_zip(flavor, &path, target_id.as_deref()) {
                     Ok(msg) => {
                         self.state = engine.state;
                         self.refresh_downloads();
-                        self.set_toast(msg, false);
+                        self.set_toast(format!("[{}] {}", flavor.label(), msg), false);
                     }
                     Err(e) => self.set_toast(format!("Zip install failed: {e}"), true),
                 }
             }
             Err(e) => self.set_toast(format!("Engine error: {e}"), true),
         }
+    }
+
+    fn zip_matches_flavor(&self, z: &LocalZipCandidate, flavor: Flavor) -> bool {
+        if z.matched_flavor == Some(flavor) {
+            return true;
+        }
+        if z.matched_flavor.is_some() {
+            // Matched an installed addon in a DIFFERENT flavor — only also show in `flavor`
+            // if the zip explicitly declares support for `flavor` too.
+            return z.supported_flavors.contains(&flavor);
+        }
+        if !z.supported_flavors.is_empty() {
+            return z.supported_flavors.contains(&flavor);
+        }
+        true
     }
 
     fn poll_bg_events(&mut self) {
@@ -549,6 +648,30 @@ impl WoWForgeApp {
                 }
                 BgEvent::ChangelogLoaded { title, body } => {
                     self.changelog_modal = Some((title, body));
+                }
+                BgEvent::VersionsLoaded {
+                    flavor,
+                    addon_id,
+                    addon_name,
+                    res,
+                } => {
+                    self.busy_label = None;
+                    match res {
+                        Ok(list) if list.is_empty() => {
+                            self.set_toast(
+                                format!(
+                                    "No version history available for {addon_name} (requires CurseForge key or linked GitHub repo)"
+                                ),
+                                true,
+                            );
+                        }
+                        Ok(list) => {
+                            self.versions_modal = Some((flavor, addon_id, addon_name, list));
+                        }
+                        Err(e) => {
+                            self.set_toast(format!("Failed to load versions: {e}"), true);
+                        }
+                    }
                 }
                 BgEvent::KeyTested(res) => {
                     self.busy_label = None;
@@ -632,7 +755,7 @@ impl WoWForgeApp {
                 .collect()
         });
         for path in dropped {
-            self.install_local_zip_now(path, None);
+            self.install_local_zip_now(self.active_flavor, path, None);
         }
     }
 }
@@ -702,7 +825,11 @@ impl eframe::App for WoWForgeApp {
                 {
                     self.active_tab = Tab::Browse;
                 }
-                let dl_count = self.download_zips.len();
+                let dl_count = self
+                    .download_zips
+                    .iter()
+                    .filter(|z| self.zip_matches_flavor(z, self.active_flavor))
+                    .count();
                 if nav_item(
                     ui,
                     p,
@@ -958,6 +1085,126 @@ impl eframe::App for WoWForgeApp {
                 self.changelog_modal = None;
             }
         }
+
+        // Floating Version History / Rollback Modal
+        if let Some((ver_flavor, addon_id, addon_name, versions)) = self.versions_modal.clone() {
+            let mut open = true;
+            let mut install_ver: Option<AddonVersionEntry> = None;
+            let busy = self.busy_label.is_some();
+
+            egui::Window::new(format!("{addon_name} — Version History ({})", ver_flavor.label()))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size(Vec2::new(660.0, 440.0))
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        capsule_toggle(ui, p, &mut self.pin_on_rollback);
+                        ui.label(
+                            RichText::new(
+                                "Set addon to Manual Only after installing a specific version (prevents auto-update overwrite)",
+                            )
+                            .size(12.0)
+                            .color(p.text_secondary),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for v in &versions {
+                                compact_card_frame(p).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&v.version)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                );
+                                                let (ch_fg, ch_bg) = match v.channel {
+                                                    ReleaseChannel::Stable => (p.success, p.success_bg),
+                                                    ReleaseChannel::Beta => (p.warning, p.warning_bg),
+                                                    ReleaseChannel::Alpha => (p.danger, p.danger_bg),
+                                                };
+                                                pill_badge(ui, v.channel.label(), ch_fg, ch_bg);
+                                                pill_badge(
+                                                    ui,
+                                                    v.provider.label(),
+                                                    p.secondary,
+                                                    p.secondary_bg,
+                                                );
+                                            });
+                                            let date = v
+                                                .published_at
+                                                .map(|d| d.format("%Y-%m-%d").to_string())
+                                                .unwrap_or_else(|| "Unknown date".into());
+                                            ui.label(
+                                                RichText::new(format!("{date}  ·  {}", v.file_name))
+                                                    .size(11.5)
+                                                    .color(p.text_muted),
+                                            );
+                                        });
+
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if v.is_installed {
+                                                status_pill(
+                                                    ui,
+                                                    "Installed",
+                                                    p.success,
+                                                    p.success_bg,
+                                                );
+                                            } else if v.download_url.is_some() {
+                                                if pill_button(ui, p, "Install", true, !busy)
+                                                    .clicked()
+                                                {
+                                                    install_ver = Some(v.clone());
+                                                }
+                                            } else if let Some(ref url) = v.manual_download_url {
+                                                if tinted_pill_button(
+                                                    ui,
+                                                    p,
+                                                    "Download ↗",
+                                                    p.warning,
+                                                    p.warning_bg,
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    let _ = open::that(url);
+                                                    self.set_toast(
+                                                        "Opened historical release page — install the downloaded .zip from the Downloads tab",
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                                ui.add_space(5.0);
+                            }
+                        });
+                });
+
+            if !open {
+                self.versions_modal = None;
+            }
+            if let Some(entry) = install_ver {
+                self.spawn_install_version(
+                    ver_flavor,
+                    addon_id,
+                    entry,
+                    self.pin_on_rollback,
+                    ctx.clone(),
+                );
+            }
+        }
     }
 }
 
@@ -1150,6 +1397,7 @@ impl WoWForgeApp {
 
         let mut do_update: Option<String> = None;
         let mut do_changelog: Option<InstalledAddon> = None;
+        let mut do_versions: Option<InstalledAddon> = None;
         let mut do_set_channel: Option<(String, ReleaseChannel)> = None;
         let mut do_toggle_ignore: Option<String> = None;
         let mut do_toggle_auto: Option<String> = None;
@@ -1422,6 +1670,19 @@ impl WoWForgeApp {
                                 if tinted_pill_button(
                                     ui,
                                     p,
+                                    "Versions",
+                                    p.primary,
+                                    p.primary_bg,
+                                    !busy,
+                                )
+                                .clicked()
+                                {
+                                    do_versions = Some(addon.clone());
+                                }
+
+                                if tinted_pill_button(
+                                    ui,
+                                    p,
                                     if addon.ignored {
                                         "Resume Updates"
                                     } else {
@@ -1488,6 +1749,9 @@ impl WoWForgeApp {
         }
         if let Some(addon) = do_changelog {
             self.spawn_changelog(addon, ctx.clone());
+        }
+        if let Some(addon) = do_versions {
+            self.spawn_load_versions(self.active_flavor, addon, ctx.clone());
         }
         if let Some((id, ch)) = do_set_channel {
             if let Some(list) = self.state.flavors.get_mut(&self.active_flavor) {
@@ -1786,6 +2050,32 @@ impl WoWForgeApp {
         let p = self.pal();
         ui.horizontal(|ui| {
             self.render_flavor_switcher(ui);
+            ui.add_space(8.0);
+            let only_sel = !self.show_all_downloads;
+            if tinted_pill_button(
+                ui,
+                p,
+                &format!("Matching {}", self.active_flavor.label()),
+                if only_sel { p.primary } else { p.text_secondary },
+                if only_sel { p.primary_bg } else { p.bg_card },
+                true,
+            )
+            .clicked()
+            {
+                self.show_all_downloads = false;
+            }
+            if tinted_pill_button(
+                ui,
+                p,
+                "All Flavors",
+                if !only_sel { p.primary } else { p.text_secondary },
+                if !only_sel { p.primary_bg } else { p.bg_card },
+                true,
+            )
+            .clicked()
+            {
+                self.show_all_downloads = true;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if pill_button(ui, p, "Refresh Downloads", false, true).clicked() {
                     self.refresh_downloads();
@@ -1806,9 +2096,8 @@ impl WoWForgeApp {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "Drag and drop any WoW addon .zip onto this window, or install recent downloads detected in {} into {}.",
+                    "Drag and drop any WoW addon .zip onto this window, or install recent downloads detected in {}. Zips are automatically matched by .toc Interface version across all installed flavors.",
                     self.config.effective_downloads_dir().display(),
-                    self.active_flavor.label()
                 ))
                 .size(12.0)
                 .color(p.text_secondary),
@@ -1824,14 +2113,14 @@ impl WoWForgeApp {
                 if pill_button(
                     ui,
                     p,
-                    "Install Zip",
+                    &format!("Install to {}", self.active_flavor.label()),
                     true,
                     !self.manual_zip_path.trim().is_empty(),
                 )
                 .clicked()
                 {
                     let path = PathBuf::from(self.manual_zip_path.trim());
-                    self.install_local_zip_now(path, None);
+                    self.install_local_zip_now(self.active_flavor, path, None);
                     self.manual_zip_path.clear();
                 }
             });
@@ -1839,28 +2128,51 @@ impl WoWForgeApp {
 
         ui.add_space(12.0);
 
-        let zips = self.download_zips.clone();
+        let total_zips = self.download_zips.len();
+        let zips: Vec<LocalZipCandidate> = self
+            .download_zips
+            .iter()
+            .filter(|z| self.show_all_downloads || self.zip_matches_flavor(z, self.active_flavor))
+            .cloned()
+            .collect();
+
         if zips.is_empty() {
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
                     ui.add_space(20.0);
-                    ui.label(
-                        RichText::new("No WoW addon .zip files currently found in Downloads.")
-                            .size(13.0)
-                            .color(p.text_muted),
-                    );
+                    let empty_msg = if total_zips > 0 && !self.show_all_downloads {
+                        format!(
+                            "No {} addon .zip files in Downloads ({total_zips} zip(s) for other flavors — switch flavor or click All Flavors).",
+                            self.active_flavor.label()
+                        )
+                    } else {
+                        "No WoW addon .zip files currently found in Downloads.".into()
+                    };
+                    ui.label(RichText::new(empty_msg).size(13.0).color(p.text_muted));
                     ui.add_space(20.0);
                 });
             });
             return;
         }
 
-        let mut install_req: Option<(PathBuf, Option<String>)> = None;
+        let mut install_req: Option<(Flavor, PathBuf, Option<String>)> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for z in &zips {
+                    let target_flavor = if z.supported_flavors.is_empty()
+                        || z.supported_flavors.contains(&self.active_flavor)
+                    {
+                        if z.matched_flavor == Some(self.active_flavor) {
+                            self.active_flavor
+                        } else {
+                            z.recommended_flavor.unwrap_or(self.active_flavor)
+                        }
+                    } else {
+                        z.recommended_flavor.unwrap_or(self.active_flavor)
+                    };
+
                     compact_card_frame(p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -1872,10 +2184,17 @@ impl WoWForgeApp {
                                             .strong()
                                             .color(p.text_primary),
                                     );
+                                    for &fl in &z.supported_flavors {
+                                        pill_badge(ui, fl.label(), p.secondary, p.secondary_bg);
+                                    }
                                     if let Some(ref mname) = z.matched_addon_name {
+                                        let m_fl = z
+                                            .matched_flavor
+                                            .map(|f| format!(" ({})", f.label()))
+                                            .unwrap_or_default();
                                         pill_badge(
                                             ui,
-                                            &format!("Matches: {mname}"),
+                                            &format!("Matches: {mname}{m_fl}"),
                                             p.success,
                                             p.success_bg,
                                         );
@@ -1892,14 +2211,19 @@ impl WoWForgeApp {
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let label = if z.matched_addon_id.is_some() {
-                                    format!("Update in {}", self.active_flavor.label())
+                                let same_match = z.matched_flavor == Some(target_flavor);
+                                let label = if same_match && z.matched_addon_id.is_some() {
+                                    format!("Update in {}", target_flavor.label())
                                 } else {
-                                    format!("Install to {}", self.active_flavor.label())
+                                    format!("Install to {}", target_flavor.label())
                                 };
                                 if pill_button(ui, p, &label, true, true).clicked() {
-                                    install_req =
-                                        Some((z.path.clone(), z.matched_addon_id.clone()));
+                                    let aid = if same_match {
+                                        z.matched_addon_id.clone()
+                                    } else {
+                                        None
+                                    };
+                                    install_req = Some((target_flavor, z.path.clone(), aid));
                                 }
                             });
                         });
@@ -1908,8 +2232,8 @@ impl WoWForgeApp {
                 }
             });
 
-        if let Some((path, target)) = install_req {
-            self.install_local_zip_now(path, target);
+        if let Some((fl, path, target)) = install_req {
+            self.install_local_zip_now(fl, path, target);
         }
     }
 

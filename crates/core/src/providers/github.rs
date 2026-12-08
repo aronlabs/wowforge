@@ -1,4 +1,6 @@
-use crate::model::{AddonUpdate, Flavor, ProviderKind, ReleaseChannel, SearchResult};
+use crate::model::{
+    AddonUpdate, AddonVersionEntry, Flavor, ProviderKind, ReleaseChannel, SearchResult,
+};
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -89,6 +91,54 @@ impl<'a> GitHubClient<'a> {
                 None
             },
         }))
+    }
+
+    pub async fn list_versions(
+        &self,
+        repo: &str,
+        flavor: Flavor,
+        installed_version: &str,
+    ) -> Result<Vec<AddonVersionEntry>> {
+        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
+        let mut req = self
+            .client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", format!("wowforge/{}", crate::self_update::CURRENT_VERSION));
+        if !self.token.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", self.token.trim()));
+        }
+
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let releases: Vec<GhRelease> = resp.json().await?;
+        let mut out = Vec::new();
+        for rel in releases.into_iter().filter(|r| !r.draft) {
+            let Some(asset) = pick_zip_asset(&rel.assets, flavor) else {
+                continue;
+            };
+            let ver = clean_version_tag(&rel.tag_name);
+            let is_installed = !is_version_different(&ver, installed_version, &asset.name);
+            out.push(AddonVersionEntry {
+                provider: ProviderKind::GitHub,
+                version: ver,
+                file_id: None,
+                file_name: asset.name.clone(),
+                channel: if rel.prerelease {
+                    ReleaseChannel::Beta
+                } else {
+                    ReleaseChannel::Stable
+                },
+                published_at: rel.published_at,
+                download_url: Some(asset.browser_download_url.clone()),
+                manual_download_url: Some(rel.html_url),
+                changelog: rel.body.filter(|b| !b.trim().is_empty()),
+                is_installed,
+            });
+        }
+        Ok(out)
     }
 
     pub async fn inspect_repo(&self, repo: &str, flavor: Flavor) -> Result<SearchResult> {

@@ -1,4 +1,6 @@
-use crate::model::{AddonUpdate, Flavor, ProviderKind, ReleaseChannel, SearchResult};
+use crate::model::{
+    AddonUpdate, AddonVersionEntry, Flavor, ProviderKind, ReleaseChannel, SearchResult,
+};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -184,6 +186,62 @@ impl<'a> CurseForgeClient<'a> {
         }
         let env: CfEnvelope<Vec<CfFile>> = resp.json().await?;
         Ok(env.data)
+    }
+
+    /// Fetch version history (up to 25 recent releases) for a mod on `flavor`.
+    pub async fn list_versions(
+        &self,
+        mod_id: u32,
+        slug: Option<&str>,
+        flavor: Flavor,
+        allow_dist: bool,
+        installed_file_id: Option<u32>,
+        installed_version: &str,
+    ) -> Result<Vec<AddonVersionEntry>> {
+        let mut files = self.get_mod_files(mod_id, flavor).await?;
+        files.sort_by(|a, b| b.file_date.cmp(&a.file_date).then(b.id.cmp(&a.id)));
+
+        let mut out = Vec::with_capacity(files.len());
+        for f in files {
+            let ver = f
+                .display_name
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| f.file_name.clone());
+            let is_installed = match installed_file_id {
+                Some(cur) => cur == f.id,
+                None => {
+                    ver.eq_ignore_ascii_case(installed_version)
+                        || f.file_name.eq_ignore_ascii_case(installed_version)
+                }
+            };
+            let channel = match f.release_type {
+                2 => ReleaseChannel::Beta,
+                3 => ReleaseChannel::Alpha,
+                _ => ReleaseChannel::Stable,
+            };
+            let download_url = if allow_dist {
+                f.download_url.clone().filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let manual_download_url = slug.map(|s| {
+                format!("https://www.curseforge.com/wow/addons/{s}/download/{}", f.id)
+            });
+            out.push(AddonVersionEntry {
+                provider: ProviderKind::CurseForge,
+                version: ver,
+                file_id: Some(f.id),
+                file_name: f.file_name,
+                channel,
+                published_at: f.file_date,
+                download_url,
+                manual_download_url,
+                changelog: None,
+                is_installed,
+            });
+        }
+        Ok(out)
     }
 
     /// Match local addon folder fingerprints against CurseForge's database.

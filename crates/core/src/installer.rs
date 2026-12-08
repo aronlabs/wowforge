@@ -1,9 +1,9 @@
-use crate::model::{InstalledAddon, LocalZipCandidate};
+use crate::model::{Flavor, InstalledAddon, LocalZipCandidate};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
 
@@ -235,11 +235,13 @@ pub async fn download_to_temp(
     Ok(dest)
 }
 
-/// Scan `~/Downloads` for recent `.zip` files that contain WoW `.toc` addon folders
-/// and match them against currently installed addons.
+/// Scan `~/Downloads` for recent `.zip` files that contain WoW `.toc` addon folders,
+/// inspect their `## Interface:` headers for supported WoW flavors, and match them across
+/// ALL installed flavors so e.g. Forever-only zips are never mis-targeted to Retail.
 pub fn scan_downloads_for_addon_zips(
     downloads_dir: &Path,
-    installed: &[InstalledAddon],
+    all_flavors: &BTreeMap<Flavor, Vec<InstalledAddon>>,
+    active_flavor: Flavor,
 ) -> Vec<LocalZipCandidate> {
     let Ok(rd) = std::fs::read_dir(downloads_dir) else {
         return Vec::new();
@@ -273,25 +275,73 @@ pub fn scan_downloads_for_addon_zips(
 
     let mut out = Vec::new();
     for (path, meta) in zips {
-        let Ok(folders) = inspect_addon_zip(&path) else {
+        let Ok((folders, supported_flavors, has_toc)) = inspect_addon_zip_details(&path) else {
             continue;
         };
-        if folders.is_empty() {
-            continue;
-        }
-        // Check if at least one folder actually has a .toc (inspect_addon_zip prioritizes toc folders;
-        // verify quickly so we don't list random non-WoW zips from ~/Downloads).
-        if !zip_contains_toc(&path) {
+        if !has_toc || folders.is_empty() {
             continue;
         }
 
-        let matched = installed.iter().find(|addon| {
-            addon.folders.iter().any(|f| {
-                folders
+        // Helper to find matching installed addon inside one flavor
+        let find_in = |fl: Flavor| -> Option<&InstalledAddon> {
+            all_flavors.get(&fl)?.iter().find(|addon| {
+                addon
+                    .folders
                     .iter()
-                    .any(|zf| zf.eq_ignore_ascii_case(f))
+                    .any(|f| folders.iter().any(|zf| zf.eq_ignore_ascii_case(f)))
             })
-        });
+        };
+
+        let active_supported =
+            supported_flavors.is_empty() || supported_flavors.contains(&active_flavor);
+
+        // Prefer matching inside active flavor ONLY if the zip supports active flavor;
+        // otherwise search across all other installed flavors!
+        let mut matched_flavor: Option<Flavor> = None;
+        let mut matched_addon: Option<&InstalledAddon> = None;
+
+        if active_supported {
+            if let Some(a) = find_in(active_flavor) {
+                matched_flavor = Some(active_flavor);
+                matched_addon = Some(a);
+            }
+        }
+        if matched_addon.is_none() {
+            for &fl in all_flavors.keys() {
+                if !supported_flavors.is_empty() && !supported_flavors.contains(&fl) {
+                    continue;
+                }
+                if let Some(a) = find_in(fl) {
+                    matched_flavor = Some(fl);
+                    matched_addon = Some(a);
+                    break;
+                }
+            }
+        }
+        // Last resort: folder match in any flavor even if `.toc` lacked Interface line
+        if matched_addon.is_none() {
+            for &fl in all_flavors.keys() {
+                if let Some(a) = find_in(fl) {
+                    matched_flavor = Some(fl);
+                    matched_addon = Some(a);
+                    break;
+                }
+            }
+        }
+
+        let recommended_flavor = matched_flavor
+            .or_else(|| {
+                if active_supported {
+                    Some(active_flavor)
+                } else {
+                    supported_flavors
+                        .iter()
+                        .copied()
+                        .find(|f| all_flavors.contains_key(f))
+                        .or_else(|| supported_flavors.first().copied())
+                }
+            })
+            .or(Some(active_flavor));
 
         let modified_at: DateTime<Utc> = meta
             .modified()
@@ -308,12 +358,77 @@ pub fn scan_downloads_for_addon_zips(
             size_bytes: meta.len(),
             modified_at,
             detected_folders: folders,
-            matched_addon_id: matched.map(|a| a.id.clone()),
-            matched_addon_name: matched.map(|a| a.name.clone()),
+            supported_flavors,
+            recommended_flavor,
+            matched_addon_id: matched_addon.map(|a| a.id.clone()),
+            matched_addon_name: matched_addon.map(|a| a.name.clone()),
+            matched_flavor,
         });
     }
 
     out
+}
+
+/// Inspect a `.zip` and return `(top_folders, supported_flavors_from_toc, has_any_toc)`.
+pub fn inspect_addon_zip_details(zip_path: &Path) -> Result<(Vec<String>, Vec<Flavor>, bool)> {
+    let folders = inspect_addon_zip(zip_path)?;
+    let file = File::open(zip_path)?;
+    let mut archive = ZipArchive::new(file)?;
+
+    let mut has_toc = false;
+    let mut flavors = BTreeSet::new();
+
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        let name_lc = entry.name().to_ascii_lowercase();
+        if !name_lc.ends_with(".toc") {
+            continue;
+        }
+        has_toc = true;
+
+        // Also inspect standard WoW flavor suffixes in .toc filenames (`_Mainline.toc`, `_Camelot.toc`, etc.)
+        if name_lc.ends_with("_mainline.toc") {
+            flavors.insert(Flavor::Retail);
+        } else if name_lc.ends_with("_camelot.toc") || name_lc.ends_with("_forever.toc") {
+            flavors.insert(Flavor::Forever);
+        } else if name_lc.ends_with("_vanilla.toc") {
+            flavors.insert(Flavor::ClassicEra);
+        } else if name_lc.ends_with("_tbc.toc") || name_lc.ends_with("_bcc.toc") {
+            flavors.insert(Flavor::ClassicTbc);
+        } else if name_lc.ends_with("_cata.toc")
+            || name_lc.ends_with("_mists.toc")
+            || name_lc.ends_with("_wrath.toc")
+        {
+            flavors.insert(Flavor::Classic);
+        }
+
+        // Read first 4 KB of each .toc for `## Interface:` header lines
+        let mut buf = Vec::new();
+        let _ = entry.take(4096).read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf);
+        for line in text.lines() {
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
+            if !trimmed.starts_with("##") {
+                continue;
+            }
+            let rest = trimmed.trim_start_matches('#').trim();
+            if let Some((k, v)) = rest.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("interface") {
+                    for part in v.split(',') {
+                        if let Ok(num) = part.trim().parse::<u32>() {
+                            if let Some(fl) = Flavor::from_toc_interface(num) {
+                                flavors.insert(fl);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((folders, flavors.into_iter().collect(), has_toc))
 }
 
 /// Create a timestamped backup `.zip` of a flavor's `WTF/` directory.
@@ -358,23 +473,6 @@ fn add_dir_to_zip(
         }
     }
     Ok(())
-}
-
-fn zip_contains_toc(zip_path: &Path) -> bool {
-    let Ok(file) = File::open(zip_path) else {
-        return false;
-    };
-    let Ok(mut archive) = ZipArchive::new(file) else {
-        return false;
-    };
-    for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(i) {
-            if entry.name().to_ascii_lowercase().ends_with(".toc") {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn detect_single_wrapper(archive: &mut ZipArchive<File>) -> Result<Option<PathBuf>> {

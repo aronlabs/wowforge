@@ -84,6 +84,12 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// List recent available versions for an installed addon (for browsing/rollback)
+    Versions {
+        addon: String,
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+    },
     /// Create a timestamped backup zip of a flavor's WTF directory
     BackupWtf {
         #[arg(long, default_value = "retail")]
@@ -467,6 +473,45 @@ async fn main() -> Result<()> {
                 info.latest_version,
                 installed.display()
             );
+        }
+        Cmd::Versions { addon, flavor } => {
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            let found = engine
+                .state
+                .flavors
+                .get(&f)
+                .and_then(|list| {
+                    list.iter().find(|a| {
+                        a.id.eq_ignore_ascii_case(&addon)
+                            || a.name.eq_ignore_ascii_case(&addon)
+                            || a.primary_folder.eq_ignore_ascii_case(&addon)
+                    })
+                })
+                .cloned()
+                .with_context(|| format!("Addon '{addon}' not found in {}", f.label()))?;
+            let versions = engine.list_addon_versions(f, &found).await?;
+            if versions.is_empty() {
+                println!("No version history available for {} ({}).", found.name, f.label());
+            } else {
+                println!("=== {} ({}) — {} versions ===", found.name, f.label(), versions.len());
+                for v in versions {
+                    let cur = if v.is_installed { " *INSTALLED*" } else { "" };
+                    let date = v
+                        .published_at
+                        .map(|d| d.format("%Y-%m-%d").to_string())
+                        .unwrap_or_else(|| "          ".into());
+                    let dl = if v.download_url.is_some() { "DIRECT" } else { "BROWSER" };
+                    println!(
+                        "  {} | {:6} | {:7} | {:24} | {}{}",
+                        date,
+                        v.channel.label(),
+                        dl,
+                        v.version,
+                        v.file_name,
+                        cur
+                    );
+                }
+            }
         }
         Cmd::BackupWtf { flavor } => {
             let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;

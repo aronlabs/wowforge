@@ -11,8 +11,8 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use config::Config;
 use model::{
-    AddonUpdate, DetectedFlavor, Flavor, InstalledAddon, LocalZipCandidate, PersistedState,
-    ProviderKind, SearchResult,
+    AddonUpdate, AddonVersionEntry, DetectedFlavor, Flavor, InstalledAddon, LocalZipCandidate,
+    PersistedState, ProviderKind, SearchResult,
 };
 use providers::curseforge::{build_cf_update, pick_best_cf_file, CurseForgeClient};
 use providers::github::GitHubClient;
@@ -836,9 +836,116 @@ impl WoWForgeEngine {
     }
 
     pub fn scan_downloads(&self, flavor: Flavor) -> Vec<LocalZipCandidate> {
-        let installed = self.state.flavors.get(&flavor).map(|v| v.as_slice()).unwrap_or(&[]);
         let dir = self.config.effective_downloads_dir();
-        installer::scan_downloads_for_addon_zips(&dir, installed)
+        installer::scan_downloads_for_addon_zips(&dir, &self.state.flavors, flavor)
+    }
+
+    /// Fetch available historical/alternate versions for `addon` in `flavor`
+    /// (CurseForge files and/or GitHub Releases) so the user can revert or pick a beta/older build.
+    pub async fn list_addon_versions(
+        &self,
+        flavor: Flavor,
+        addon: &InstalledAddon,
+    ) -> Result<Vec<AddonVersionEntry>> {
+        let cf = CurseForgeClient::new(&self.http, &self.config.curseforge_api_key);
+        let gh = GitHubClient::new(&self.http, &self.config.github_token);
+
+        let mut versions = Vec::new();
+        let allow_dist = addon.allow_cf_distribution.unwrap_or(true);
+
+        if let Some(cf_id) = addon.curseforge_id {
+            if cf.is_configured() {
+                if let Ok(cf_vers) = cf
+                    .list_versions(
+                        cf_id,
+                        addon.curseforge_slug.as_deref(),
+                        flavor,
+                        allow_dist,
+                        addon.curseforge_file_id,
+                        &addon.version,
+                    )
+                    .await
+                {
+                    versions.extend(cf_vers);
+                }
+            }
+        }
+
+        // If no direct downloadable CF versions (e.g. opt-out, no CF key, or GitHub addon),
+        // also pull GitHub Releases when a repo is linked.
+        let has_direct_cf = versions.iter().any(|v| v.download_url.is_some());
+        if !has_direct_cf {
+            if let Some(ref repo) = addon.github_repo {
+                if let Ok(gh_vers) = gh.list_versions(repo, flavor, &addon.version).await {
+                    if !gh_vers.is_empty() {
+                        // Prefer direct GitHub versions when CurseForge opted out
+                        versions = gh_vers;
+                    }
+                }
+            }
+        }
+
+        Ok(versions)
+    }
+
+    /// Download and install a specific chosen version (e.g. rollback to an older release).
+    /// Optionally switches the addon to `Manual Only` (`auto_update_disabled = true`) so
+    /// automatic updates do not immediately overwrite the pinned version.
+    pub async fn install_addon_version(
+        &mut self,
+        flavor: Flavor,
+        addon_id: &str,
+        entry: &AddonVersionEntry,
+        pin_manual_only: bool,
+    ) -> Result<String> {
+        let addons_dir = self
+            .config
+            .addons_dir_for(flavor)
+            .with_context(|| format!("No WoW {} directory configured", flavor.label()))?;
+
+        let download_url = entry.download_url.as_deref().context(
+            "This release has no direct download URL (CurseForge opt-out). Use Download in Browser instead.",
+        )?;
+
+        let (old_folders, name) = {
+            let list = self.state.flavors.get(&flavor).context("Flavor not found")?;
+            let addon = list
+                .iter()
+                .find(|a| a.id == addon_id)
+                .context("Addon not found")?;
+            (addon.folders.clone(), addon.name.clone())
+        };
+
+        let tmp_zip = installer::download_to_temp(&self.http, download_url, &entry.file_name).await?;
+        let install_res = installer::install_zip_to_addons_dir(&tmp_zip, &addons_dir, &old_folders);
+        let _ = std::fs::remove_file(&tmp_zip);
+        let new_folders = install_res?;
+
+        if let Some(list) = self.state.flavors.get_mut(&flavor) {
+            if let Some(addon) = list.iter_mut().find(|a| a.id == addon_id) {
+                addon.folders = new_folders;
+                addon.version = entry.version.clone();
+                if let Some(fid) = entry.file_id {
+                    addon.curseforge_file_id = Some(fid);
+                }
+                addon.file_name_on_disk = Some(entry.file_name.clone());
+                addon.installed_at = Some(Utc::now());
+                if pin_manual_only {
+                    addon.auto_update_disabled = true;
+                }
+                // Clear stale update flag until next check (or keep accurate)
+                addon.latest_update = None;
+            }
+        }
+        let _ = Config::save_state(&self.state);
+        Ok(if pin_manual_only {
+            format!(
+                "Installed {} {} (set to Manual Only to keep this version)",
+                name, entry.version
+            )
+        } else {
+            format!("Installed {} {}", name, entry.version)
+        })
     }
 
     pub async fn fetch_changelog(&self, addon: &InstalledAddon) -> String {

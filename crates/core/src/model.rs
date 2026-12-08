@@ -129,6 +129,18 @@ impl Flavor {
         }
     }
 
+    /// Map a WoW `.toc` `## Interface:` integer (e.g. `120107`, `16001`, `11509`) to a `Flavor`.
+    pub fn from_toc_interface(iface: u32) -> Option<Self> {
+        match iface {
+            16000..=16999 => Some(Flavor::Forever),
+            100000..=199999 => Some(Flavor::Retail),
+            11000..=11999 => Some(Flavor::ClassicEra),
+            20000..=29999 => Some(Flavor::ClassicTbc),
+            30000..=59999 => Some(Flavor::Classic),
+            _ => None,
+        }
+    }
+
     /// Keywords used to prefer flavor-specific GitHub release zip assets.
     pub fn asset_keywords(self) -> &'static [&'static str] {
         match self {
@@ -344,6 +356,15 @@ mod tests {
         assert!(!sample_addon(true, false, true).is_auto_update_eligible());
         assert!(!sample_addon(false, false, false).is_auto_update_eligible());
     }
+
+    #[test]
+    fn maps_toc_interface_numbers_to_flavors() {
+        assert_eq!(Flavor::from_toc_interface(16001), Some(Flavor::Forever));
+        assert_eq!(Flavor::from_toc_interface(120107), Some(Flavor::Retail));
+        assert_eq!(Flavor::from_toc_interface(11509), Some(Flavor::ClassicEra));
+        assert_eq!(Flavor::from_toc_interface(20506), Some(Flavor::ClassicTbc));
+        assert_eq!(Flavor::from_toc_interface(50504), Some(Flavor::Classic));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,6 +405,21 @@ pub struct SearchResult {
     pub file_id: Option<u32>,
 }
 
+/// A historical or alternate release version available to install/revert to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddonVersionEntry {
+    pub provider: ProviderKind,
+    pub version: String,
+    pub file_id: Option<u32>,
+    pub file_name: String,
+    pub channel: ReleaseChannel,
+    pub published_at: Option<DateTime<Utc>>,
+    pub download_url: Option<String>,
+    pub manual_download_url: Option<String>,
+    pub changelog: Option<String>,
+    pub is_installed: bool,
+}
+
 /// A recent `.zip` file found in `~/Downloads` that looks like a WoW addon archive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalZipCandidate {
@@ -392,8 +428,16 @@ pub struct LocalZipCandidate {
     pub size_bytes: u64,
     pub modified_at: DateTime<Utc>,
     pub detected_folders: Vec<String>,
+    /// Flavors declared by `## Interface:` inside the zip's `.toc` file(s).
+    #[serde(default)]
+    pub supported_flavors: Vec<Flavor>,
+    /// Best target flavor for this zip (matched installed addon or `.toc` interface).
+    #[serde(default)]
+    pub recommended_flavor: Option<Flavor>,
     pub matched_addon_id: Option<String>,
     pub matched_addon_name: Option<String>,
+    #[serde(default)]
+    pub matched_flavor: Option<Flavor>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
