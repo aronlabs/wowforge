@@ -141,6 +141,28 @@ impl Flavor {
         }
     }
 
+    /// BigWigs packager `release.json` flavor identifiers in preference order.
+    pub fn release_json_flavors(self) -> &'static [&'static str] {
+        match self {
+            Flavor::Retail | Flavor::Ptr | Flavor::Beta => &["mainline"],
+            Flavor::Forever => &["forever"],
+            Flavor::Classic | Flavor::ClassicPtr => &["mists", "cata", "wrath"],
+            Flavor::ClassicEra => &["classic"],
+            Flavor::ClassicTbc => &["bcc", "tbc"],
+        }
+    }
+
+    /// Fallback WoW `.toc` interface integer when neither `product.db` nor `.build.info` reports one.
+    pub fn default_interface_version(self) -> u32 {
+        match self {
+            Flavor::Retail | Flavor::Ptr | Flavor::Beta => 120105,
+            Flavor::Forever => 16001,
+            Flavor::Classic | Flavor::ClassicPtr => 50500,
+            Flavor::ClassicEra => 11507,
+            Flavor::ClassicTbc => 20505,
+        }
+    }
+
     /// Keywords used to prefer flavor-specific GitHub release zip assets.
     pub fn asset_keywords(self) -> &'static [&'static str] {
         match self {
@@ -189,13 +211,14 @@ impl ReleaseChannel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     CurseForge,
     GitHub,
     WoWInterface,
     TukUI,
+    RaiderIO,
     #[default]
     Local,
 }
@@ -207,7 +230,58 @@ impl ProviderKind {
             ProviderKind::GitHub => "GitHub",
             ProviderKind::WoWInterface => "WoWInterface",
             ProviderKind::TukUI => "TukUI",
+            ProviderKind::RaiderIO => "Raider.IO",
             ProviderKind::Local => "Local",
+        }
+    }
+}
+
+/// An author donation / sponsorship link extracted from `.toc` or `.github/FUNDING.yml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingLink {
+    pub platform: String,
+    pub url: String,
+}
+
+/// A WoW addon category (CurseForge classId=1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonCategory {
+    pub id: u32,
+    pub name: String,
+    pub slug: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowseSort {
+    #[default]
+    Popularity,
+    TotalDownloads,
+    LastUpdated,
+}
+
+impl BrowseSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            BrowseSort::Popularity => "Popular",
+            BrowseSort::TotalDownloads => "Most Downloads",
+            BrowseSort::LastUpdated => "Recently Updated",
+        }
+    }
+
+    /// CurseForge `/v1/mods/search` `sortField` value.
+    pub fn curseforge_sort_field(self) -> &'static str {
+        match self {
+            BrowseSort::Popularity => "2",
+            BrowseSort::TotalDownloads => "6",
+            BrowseSort::LastUpdated => "3",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            BrowseSort::Popularity => BrowseSort::TotalDownloads,
+            BrowseSort::TotalDownloads => BrowseSort::LastUpdated,
+            BrowseSort::LastUpdated => BrowseSort::Popularity,
         }
     }
 }
@@ -217,6 +291,9 @@ pub struct DetectedFlavor {
     pub flavor: Flavor,
     pub flavor_dir: PathBuf,
     pub addons_dir: PathBuf,
+    /// Installed WoW patch/build version from Battle.net `product.db` or `.build.info` (e.g. `"12.1.5.70688"`).
+    #[serde(default)]
+    pub game_version: Option<String>,
 }
 
 /// An installed (and tracked) addon within one WoW flavor.
@@ -265,6 +342,18 @@ pub struct InstalledAddon {
     pub installed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub file_name_on_disk: Option<String>,
+    /// Required addon folder dependencies declared via `.toc` `## RequiredDeps:` / `## Dependencies:`.
+    #[serde(default)]
+    pub required_deps: Vec<String>,
+    /// Optional addon category from `.toc` `## X-Category:` or provider metadata.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Optional author funding / donation links (`Ko-fi`, `Patreon`, `GitHub Sponsors`, etc.).
+    #[serde(default)]
+    pub funding_links: Vec<FundingLink>,
+    /// True when managed by an external updater (e.g. Raider.IO desktop app) so WoWForge leaves it alone.
+    #[serde(default)]
+    pub externally_managed: bool,
 
     /// Transient / cached update status populated by `check_updates`.
     #[serde(default)]
@@ -273,7 +362,7 @@ pub struct InstalledAddon {
 
 impl InstalledAddon {
     pub fn has_update(&self) -> bool {
-        if self.ignored {
+        if self.ignored || self.externally_managed {
             return false;
         }
         self.latest_update
@@ -290,13 +379,67 @@ impl InstalledAddon {
     }
 
     pub fn is_auto_update_eligible(&self) -> bool {
-        if self.ignored || self.auto_update_disabled {
+        if self.ignored || self.externally_managed || self.auto_update_disabled {
             return false;
         }
         self.latest_update
             .as_ref()
             .map(|u| u.is_newer && u.download_url.is_some())
             .unwrap_or(false)
+    }
+
+    /// Returns `true` if this addon's pending update targets a WoW patch newer than `installed_game_ver`.
+    pub fn has_game_version_mismatch(&self, installed_game_ver: Option<&str>) -> bool {
+        let Some(inst) = installed_game_ver else {
+            return false;
+        };
+        let Some(target) = self
+            .latest_update
+            .as_ref()
+            .filter(|u| u.is_newer)
+            .and_then(|u| u.target_game_version.as_deref())
+        else {
+            return false;
+        };
+        crate::product_db::is_target_newer_than_installed(target, inst)
+    }
+
+    /// Return all providers this addon can switch between based on its known IDs.
+    pub fn available_providers(&self) -> Vec<ProviderKind> {
+        let mut out = Vec::new();
+        if self.curseforge_id.is_some() {
+            out.push(ProviderKind::CurseForge);
+        }
+        if self.github_repo.is_some() {
+            out.push(ProviderKind::GitHub);
+        }
+        if self.wowi_id.is_some() {
+            out.push(ProviderKind::WoWInterface);
+        }
+        if self.tukui_slug.is_some() {
+            out.push(ProviderKind::TukUI);
+        }
+        out
+    }
+
+    /// Return any `.toc` required dependencies that are not present among installed folders
+    /// (case-insensitive, excluding built-in `Blizzard_*` addons and folders owned by this addon).
+    pub fn missing_required_deps(&self, installed_folders_lc: &std::collections::HashSet<String>) -> Vec<String> {
+        let mut missing = Vec::new();
+        for dep in &self.required_deps {
+            let lc = dep.trim().to_ascii_lowercase();
+            if lc.is_empty() || lc.starts_with("blizzard_") {
+                continue;
+            }
+            let self_owned = self
+                .folders
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&lc));
+            if !self_owned && !installed_folders_lc.contains(&lc) && !missing.iter().any(|m: &String| m.eq_ignore_ascii_case(dep)) {
+                missing.push(dep.clone());
+            }
+        }
+        missing
     }
 }
 
@@ -329,6 +472,10 @@ mod tests {
             allow_cf_distribution: Some(true),
             installed_at: None,
             file_name_on_disk: None,
+            required_deps: Vec::new(),
+            category: None,
+            funding_links: Vec::new(),
+            externally_managed: false,
             latest_update: Some(AddonUpdate {
                 provider: ProviderKind::CurseForge,
                 latest_version: "2.0".into(),
@@ -345,6 +492,7 @@ mod tests {
                 is_newer: true,
                 via_fallback: false,
                 fallback_note: None,
+                target_game_version: None,
             }),
         }
     }
@@ -365,6 +513,30 @@ mod tests {
         assert_eq!(Flavor::from_toc_interface(20506), Some(Flavor::ClassicTbc));
         assert_eq!(Flavor::from_toc_interface(50504), Some(Flavor::Classic));
     }
+
+    #[test]
+    fn detects_missing_required_deps_and_game_version_mismatch() {
+        let mut addon = sample_addon(false, false, true);
+        addon.required_deps = vec![
+            "Blizzard_CombatLog".into(),
+            "Sample".into(),
+            "Ace3".into(),
+            "MissingLib".into(),
+        ];
+        let installed: std::collections::HashSet<String> =
+            ["sample".to_string(), "ace3".to_string()].into_iter().collect();
+        assert_eq!(addon.missing_required_deps(&installed), vec!["MissingLib".to_string()]);
+
+        addon.latest_update.as_mut().unwrap().target_game_version = Some("12.2.0".into());
+        assert!(addon.has_game_version_mismatch(Some("12.1.5.70688")));
+        assert!(!addon.has_game_version_mismatch(Some("12.2.0.80000")));
+
+        addon.github_repo = Some("owner/sample".into());
+        assert_eq!(
+            addon.available_providers(),
+            vec![ProviderKind::CurseForge, ProviderKind::GitHub]
+        );
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,6 +554,9 @@ pub struct AddonUpdate {
     pub is_newer: bool,
     pub via_fallback: bool,
     pub fallback_note: Option<String>,
+    /// Target WoW patch version declared by the release (e.g. `"12.2.0"`), used for patch-mismatch warnings.
+    #[serde(default)]
+    pub target_game_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -403,6 +578,15 @@ pub struct SearchResult {
     pub direct_download_url: Option<String>,
     pub file_name: Option<String>,
     pub file_id: Option<u32>,
+    /// Required CurseForge dependency mod IDs (relationType = 3) for automatic dependency installation.
+    #[serde(default)]
+    pub required_dependency_cf_ids: Vec<u32>,
+    /// Author funding/donation links if known.
+    #[serde(default)]
+    pub funding_links: Vec<FundingLink>,
+    /// Category names for Browse display.
+    #[serde(default)]
+    pub categories: Vec<String>,
 }
 
 /// A historical or alternate release version available to install/revert to.

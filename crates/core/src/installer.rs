@@ -189,11 +189,12 @@ pub fn remove_addon_folders(addons_dir: &Path, folders: &[String]) -> Result<usi
     Ok(removed)
 }
 
-/// Download a URL to a temporary file and return its path.
-pub async fn download_to_temp(
+/// Download a URL to a temporary file with automatic retry/backoff and optional GitHub PAT auth.
+pub async fn download_to_temp_with_auth(
     client: &reqwest::Client,
     url: &str,
     hint_name: &str,
+    github_token: Option<&str>,
 ) -> Result<PathBuf> {
     let cache_dir = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -221,18 +222,63 @@ pub async fn download_to_temp(
         file_name
     ));
 
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("Download request failed for {url}"))?;
-    if !resp.status().is_success() {
-        bail!("HTTP {} downloading {url}", resp.status());
+    let is_gh_api_asset = url.contains("api.github.com/") && url.contains("/releases/assets/");
+    let backoffs_ms = [500u64, 1500, 3000];
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for attempt in 0..=backoffs_ms.len() {
+        let mut req = client.get(url).header(
+            "User-Agent",
+            format!("wowforge/{}", crate::self_update::CURRENT_VERSION),
+        );
+        if is_gh_api_asset {
+            req = req.header("Accept", "application/octet-stream");
+            if let Some(tok) = github_token.map(str::trim).filter(|t| !t.is_empty()) {
+                req = req.header("Authorization", format!("Bearer {tok}"));
+            }
+        }
+
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    match resp.bytes().await {
+                        Ok(bytes) => {
+                            let mut f = File::create(&dest)?;
+                            f.write_all(&bytes)?;
+                            return Ok(dest);
+                        }
+                        Err(e) => {
+                            last_err = Some(e.into());
+                        }
+                    }
+                } else if status.is_server_error() || status.as_u16() == 429 {
+                    last_err = Some(anyhow::anyhow!("HTTP {status} downloading {url}"));
+                } else {
+                    // Non-retryable client error (e.g. 403/404/410 expired CDN link)
+                    bail!("HTTP {status} downloading {url}");
+                }
+            }
+            Err(e) => {
+                last_err = Some(anyhow::Error::new(e).context(format!("Download request failed for {url}")));
+            }
+        }
+
+        if let Some(&delay) = backoffs_ms.get(attempt) {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
     }
-    let bytes = resp.bytes().await?;
-    let mut f = File::create(&dest)?;
-    f.write_all(&bytes)?;
-    Ok(dest)
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Download failed for {url}")))
+}
+
+/// Download a URL to a temporary file and return its path (with automatic retry).
+pub async fn download_to_temp(
+    client: &reqwest::Client,
+    url: &str,
+    hint_name: &str,
+) -> Result<PathBuf> {
+    download_to_temp_with_auth(client, url, hint_name, None).await
 }
 
 /// Scan `~/Downloads` for recent `.zip` files that contain WoW `.toc` addon folders,

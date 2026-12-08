@@ -1,7 +1,7 @@
 use crate::model::{DetectedFlavor, Flavor, PersistedState};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +53,20 @@ pub struct Config {
     /// Automatically delete a `.zip` from Downloads after installing it via the Downloads tab.
     #[serde(default = "default_true")]
     pub delete_zip_after_install: bool,
+
+    /// Generate the lightweight in-game `WoWForge_Companion` addon so WoW notifies you on login
+    /// when addon updates are waiting.
+    #[serde(default)]
+    pub enable_companion_addon: bool,
+
+    /// Warn before updating (and skip during auto-update) when an addon release targets a newer
+    /// WoW patch than the currently installed client version.
+    #[serde(default = "default_true")]
+    pub warn_game_version_mismatch: bool,
+
+    /// Per-flavor installed WoW version for which the user chose to silence patch-mismatch warnings.
+    #[serde(default)]
+    pub ignored_mismatch_versions: BTreeMap<Flavor, String>,
 }
 
 fn default_palette() -> String {
@@ -82,6 +96,9 @@ impl Default for Config {
             auto_update_enabled: false,
             check_app_updates: true,
             delete_zip_after_install: true,
+            enable_companion_addon: false,
+            warn_game_version_mismatch: true,
+            ignored_mismatch_versions: BTreeMap::new(),
         }
     }
 }
@@ -227,6 +244,11 @@ impl Config {
             }
         }
 
+        // Also check Battle.net's `product.db` (Windows, macOS, and Linux Wine/Lutris prefixes)
+        for prod in crate::product_db::discover_bnet_products() {
+            candidates.push(prod.install_root);
+        }
+
         // Also check CurseForge's existing AddonGameInstance.json if present
         if let Some(cf_roots) = crate::cf_import::discover_wow_roots_from_curseforge() {
             candidates.extend(cf_roots);
@@ -252,11 +274,20 @@ impl Config {
         }
     }
 
-    /// Return all detected WoW flavor directories across configured roots.
+    /// Return all detected WoW flavor directories across configured roots, enriched with each
+    /// flavor's installed WoW patch/build version from `.build.info` and Battle.net `product.db`.
     pub fn detect_flavors(&self) -> Vec<DetectedFlavor> {
+        let mut bnet_versions: HashMap<Flavor, String> = HashMap::new();
+        for prod in crate::product_db::discover_bnet_products() {
+            if let (Some(fl), Some(ver)) = (prod.flavor, prod.version) {
+                bnet_versions.entry(fl).or_insert(ver);
+            }
+        }
+
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         for root in &self.wow_roots {
+            let build_info_versions = crate::product_db::parse_build_info_file(root);
             for &flavor in Flavor::ALL {
                 let flavor_dir = root.join(flavor.dir_name());
                 let addons_dir = flavor_dir.join("Interface").join("AddOns");
@@ -266,10 +297,15 @@ impl Config {
                         std::fs::canonicalize(&flavor_dir).unwrap_or_else(|_| flavor_dir.clone()),
                     );
                     if seen.insert(key) {
+                        let game_version = build_info_versions
+                            .get(&flavor)
+                            .cloned()
+                            .or_else(|| bnet_versions.get(&flavor).cloned());
                         out.push(DetectedFlavor {
                             flavor,
                             flavor_dir,
                             addons_dir,
+                            game_version,
                         });
                     }
                 }

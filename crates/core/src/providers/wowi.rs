@@ -1,5 +1,6 @@
 use crate::model::{AddonUpdate, ProviderKind, SearchResult};
 use crate::providers::github::is_version_different;
+use crate::resilience::global_provider_health;
 use anyhow::{bail, Result};
 use chrono::{DateTime, TimeZone, Utc};
 use serde::Deserialize;
@@ -42,16 +43,38 @@ impl<'a> WowiClient<'a> {
     }
 
     pub async fn get_details(&self, id: u32) -> Result<Option<WowiDetails>> {
+        if let Err(msg) = global_provider_health().check_allowed(ProviderKind::WoWInterface) {
+            bail!("{msg}");
+        }
         let url = format!("{WOWI_DETAILS}/{id}.json");
-        let resp = self
+        let resp = match self
             .client
             .get(&url)
-            .header("User-Agent", "wowforge/0.1")
+            .header(
+                "User-Agent",
+                format!("wowforge/{}", crate::self_update::CURRENT_VERSION),
+            )
             .send()
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                global_provider_health()
+                    .record_failure(ProviderKind::WoWInterface, e.to_string());
+                return Err(e.into());
+            }
+        };
+        if resp.status().is_server_error() {
+            global_provider_health().record_failure(
+                ProviderKind::WoWInterface,
+                format!("HTTP {}", resp.status()),
+            );
+            return Ok(None);
+        }
         if !resp.status().is_success() {
             return Ok(None);
         }
+        global_provider_health().record_success(ProviderKind::WoWInterface);
         let list: Vec<WowiDetails> = resp.json().await?;
         Ok(list.into_iter().next())
     }
@@ -98,19 +121,42 @@ impl<'a> WowiClient<'a> {
             } else {
                 None
             },
+            target_game_version: None,
         }))
     }
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
-        let resp = self
+        if let Err(msg) = global_provider_health().check_allowed(ProviderKind::WoWInterface) {
+            bail!("{msg}");
+        }
+        let resp = match self
             .client
             .get(WOWI_FILELIST)
-            .header("User-Agent", "wowforge/0.1")
+            .header(
+                "User-Agent",
+                format!("wowforge/{}", crate::self_update::CURRENT_VERSION),
+            )
             .send()
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                global_provider_health()
+                    .record_failure(ProviderKind::WoWInterface, e.to_string());
+                return Err(e.into());
+            }
+        };
+        if resp.status().is_server_error() {
+            global_provider_health().record_failure(
+                ProviderKind::WoWInterface,
+                format!("HTTP {}", resp.status()),
+            );
+            bail!("WoWInterface catalog request failed (HTTP {})", resp.status());
+        }
         if !resp.status().is_success() {
             bail!("WoWInterface catalog request failed (HTTP {})", resp.status());
         }
+        global_provider_health().record_success(ProviderKind::WoWInterface);
         let items: Vec<WowiListItem> = resp.json().await?;
         let q = query.trim().to_ascii_lowercase();
 
@@ -151,6 +197,9 @@ impl<'a> WowiClient<'a> {
                 direct_download_url: None, // fetched from filedetails on install
                 file_name: None,
                 file_id: Some(i.id),
+                required_dependency_cf_ids: Vec::new(),
+                funding_links: Vec::new(),
+                categories: Vec::new(),
             })
             .collect())
     }

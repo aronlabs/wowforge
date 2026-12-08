@@ -1,5 +1,6 @@
 use crate::model::{AddonUpdate, ProviderKind, SearchResult};
 use crate::providers::github::is_version_different;
+use crate::resilience::global_provider_health;
 use anyhow::{bail, Result};
 use serde::Deserialize;
 
@@ -26,15 +27,34 @@ impl<'a> TukuiClient<'a> {
     }
 
     pub async fn list_all(&self) -> Result<Vec<TukuiAddon>> {
-        let resp = self
+        if let Err(msg) = global_provider_health().check_allowed(ProviderKind::TukUI) {
+            bail!("{msg}");
+        }
+        let resp = match self
             .client
             .get(TUKUI_API)
-            .header("User-Agent", "wowforge/0.1")
+            .header(
+                "User-Agent",
+                format!("wowforge/{}", crate::self_update::CURRENT_VERSION),
+            )
             .send()
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                global_provider_health().record_failure(ProviderKind::TukUI, e.to_string());
+                return Err(e.into());
+            }
+        };
+        if resp.status().is_server_error() {
+            global_provider_health()
+                .record_failure(ProviderKind::TukUI, format!("HTTP {}", resp.status()));
+            bail!("TukUI API failed (HTTP {})", resp.status());
+        }
         if !resp.status().is_success() {
             bail!("TukUI API failed (HTTP {})", resp.status());
         }
+        global_provider_health().record_success(ProviderKind::TukUI);
         let items: Vec<TukuiAddon> = resp.json().await?;
         Ok(items)
     }
@@ -63,6 +83,7 @@ impl<'a> TukuiClient<'a> {
             is_newer,
             via_fallback: false,
             fallback_note: None,
+            target_game_version: None,
         }))
     }
 
@@ -99,6 +120,9 @@ impl<'a> TukuiClient<'a> {
                 direct_download_url: a.url,
                 file_name: Some(format!("{}.zip", a.slug)),
                 file_id: None,
+                required_dependency_cf_ids: Vec::new(),
+                funding_links: Vec::new(),
+                categories: Vec::new(),
             })
             .collect())
     }

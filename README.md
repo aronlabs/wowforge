@@ -9,12 +9,16 @@ A fast, lightweight, native Rust World of Warcraft addon manager for **Linux (Wa
 - **Native GPU-accelerated UI** (`eframe` / `egui`) with deeply rounded dark slate cards
 - **Multi-flavor support:** Retail (`_retail_`), WoW: Forever (`_forever_`), Classic (`_classic_`), Classic Era (`_classic_era_`), TBC / Anniversary (`_anniversary_`), PTR & Beta
 - **Multi-source provider engine:**
-  - **CurseForge Core API v1** (using your own free API key from [console.curseforge.com](https://console.curseforge.com/))
-  - **Automatic GitHub Releases & WoWInterface fallback** for addons that opt out of 3rd-party CurseForge API downloads (`allowModDistribution: false`)
+  - **CurseForge Core API v1** (using your own free API key from [console.curseforge.com](https://console.curseforge.com/)) — including Popular/Category discovery browsing and automatic required-dependency installation
+  - **Automatic GitHub Releases & WoWInterface fallback** (with BigWigs `release.json` flavor/interface parsing, GitHub rate-limit awareness, and private-repo PAT download support) for addons that opt out of 3rd-party CurseForge API downloads (`allowModDistribution: false`)
   - **TukUI / ElvUI** open catalog
+  - **Per-provider circuit breaker & resilient downloads:** Automatic retries with exponential backoff + expired-URL refresh so a downed or rate-limited upstream never stalls your checks.
   - **1-click `curseforge://` browser install links:** Clicking *Install* on `curseforge.com` opens directly in WoWForge (with single-instance handoff and target flavor selection).
   - **Paste direct URLs in Browse:** Paste `github.com/owner/repo`, `wowinterface.com/downloads/...`, `curseforge.com/wow/addons/...`, `curseforge://...`, or direct `.zip` links to install.
   - **1-click Browser Download + `~/Downloads` auto-detector & drag-and-drop `.zip` installer** for CurseForge-exclusive opt-out addons.
+- **Battle.net `product.db` / `.build.info` auto-discovery & Patch-Version Mismatch Guard:** Detects your installed WoW patch version per flavor and warns (and holds auto-updates) when an addon release targets a newer WoW patch than what is currently installed.
+- **Optional In-Game Companion Addon (`WoWForge_Companion`):** Opt-in setting that writes a lightweight generated addon into `Interface/AddOns/` so WoW prints pending updates in chat on login (or via `/wowforge`).
+- **Smarter addon management:** Flavor-aware `.toc` parsing & `X-Part-Of` grouping, Raider.IO desktop client auto-detection, missing required-dependency warnings, per-addon **Reinstall**, **Open Folder**, in-place **Switch Provider**, multi-select bulk actions, and author **Support / Funding** links.
 - **Sync & Share addon lists:** Export any flavor's addon list as a compact `WF1:...` clipboard share code or JSON file and batch-import missing addons on another PC.
 - **Check All / Update All flavors + sorting:** Refresh or update every installed WoW flavor in one click and sort `My Addons` by Updates First, Name, Recently Updated, or Source.
 - **Safe atomic installs, version rollback & WTF manager:** Replaces only the addon's tracked folders — never touches `WTF/` or `SavedVariables/`. Includes per-addon **Version History & Rollback**, 1-click `WTF/` backup & restore (with automatic pre-restore safety backup), and conservative orphaned `SavedVariables` scanning/cleanup.
@@ -71,12 +75,25 @@ wowforge-cli set-key "<YOUR_CURSEFORGE_API_KEY>"
 
 Keys are stored locally in `~/.config/wowforge/config.toml` and are never embedded in the binary. Even without a CurseForge key, GitHub Releases, WoWInterface, TukUI, and local `.zip` installs work out of the box.
 
+### Why do some addons show `CF Opt-Out` (and skip auto-update)?
+
+`CF Opt-Out` is **not** a WoWForge setting — it is a project setting controlled by the **addon author** on CurseForge (`allowModDistribution: false`).
+
+* CurseForge allows addon authors to disable direct downloads through the 3rd-party CurseForge API (typically because CurseForge ad-revenue sharing only counts downloads made through the official CurseForge app or website).
+* When an author disables 3rd-party distribution, CurseForge's API still reports new versions to WoWForge, but omits the direct `.zip` download URL.
+* WoWForge automatically checks **GitHub Releases** and **WoWInterface** as fallbacks when available (and you can link a GitHub repo manually under **Options → GitHub Repo**).
+* If the author does not publish public GitHub Releases or a WoWInterface mirror either, auto-update skips that addon and WoWForge provides a 2-click flow instead: click **Download ↗** to save the `.zip` from CurseForge in your browser, then install it in one click from WoWForge's **Downloads** tab (which can automatically delete the `.zip` afterward).
+
 ## CLI Quick Reference
 
 ```bash
 wowforge-cli status
 wowforge-cli check
 wowforge-cli update --flavor retail
+wowforge-cli reinstall "BigWigs" --flavor retail
+wowforge-cli switch-provider "BigWigs" github --flavor retail
+wowforge-cli companion on
+wowforge-cli categories
 wowforge-cli search "BigWigs" --flavor retail
 wowforge-cli install gh:moody/dejunk --flavor forever
 wowforge-cli export --flavor forever --code

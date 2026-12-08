@@ -13,11 +13,12 @@ use theme::*;
 use wowforge_core::config::Config;
 use wowforge_core::installer::{self, OrphanedSavedVar, WtfBackupEntry};
 use wowforge_core::model::{
-    AddonVersionEntry, DetectedFlavor, Flavor, InstalledAddon, LocalZipCandidate, PersistedState,
-    ProviderKind, ReleaseChannel, SearchResult,
+    AddonCategory, AddonVersionEntry, BrowseSort, DetectedFlavor, Flavor, FundingLink,
+    InstalledAddon, LocalZipCandidate, PersistedState, ProviderKind, ReleaseChannel, SearchResult,
 };
 use wowforge_core::profile_sync;
 use wowforge_core::providers::curseforge::CurseForgeClient;
+use wowforge_core::resilience;
 use wowforge_core::self_update::{self, AppReleaseInfo};
 use wowforge_core::uri_handler::{self, ResolvedUriInstall};
 use wowforge_core::WoWForgeEngine;
@@ -85,6 +86,12 @@ enum BgEvent {
         toast: Option<(String, bool)>,
     },
     SearchResults(Result<Vec<SearchResult>, String>),
+    CategoriesLoaded(Vec<AddonCategory>),
+    FundingLoaded {
+        flavor: Flavor,
+        addon_id: String,
+        links: Vec<FundingLink>,
+    },
     ChangelogLoaded {
         title: String,
         body: String,
@@ -124,12 +131,22 @@ struct WoWForgeApp {
     expanded_addon: Option<String>,
     github_edit_buf: String,
     confirm_remove_id: Option<String>,
+    selected_addons: HashSet<String>,
+    confirm_bulk_remove: bool,
+    funding_requested: HashSet<String>,
 
     // Browse state
     browse_query: String,
     browse_source: SearchSourceFilter,
+    browse_sort: BrowseSort,
+    browse_category_id: Option<u32>,
+    browse_categories: Vec<AddonCategory>,
+    browse_initialized: bool,
     browse_results: Vec<SearchResult>,
     searching: bool,
+
+    // Patch-version mismatch confirmation modal: (flavor, installed_ver, all_ids, safe_ids, mismatched_summary)
+    mismatch_modal: Option<(Flavor, String, Vec<String>, Vec<String>, Vec<(String, String)>)>,
 
     // Downloads state
     download_zips: Vec<LocalZipCandidate>,
@@ -225,10 +242,18 @@ impl WoWForgeApp {
             expanded_addon: None,
             github_edit_buf: String::new(),
             confirm_remove_id: None,
+            selected_addons: HashSet::new(),
+            confirm_bulk_remove: false,
+            funding_requested: HashSet::new(),
             browse_query: String::new(),
             browse_source: SearchSourceFilter::All,
+            browse_sort: BrowseSort::Popularity,
+            browse_category_id: None,
+            browse_categories: Vec::new(),
+            browse_initialized: false,
             browse_results: Vec::new(),
             searching: false,
+            mismatch_modal: None,
             download_zips: downloads,
             manual_zip_path: String::new(),
             show_all_downloads: false,
@@ -288,6 +313,135 @@ impl WoWForgeApp {
             .get(&self.active_flavor)
             .map(|v| v.as_slice())
             .unwrap_or(&[])
+    }
+
+    fn current_game_version(&self, flavor: Flavor) -> Option<&str> {
+        self.flavors
+            .iter()
+            .find(|d| d.flavor == flavor)
+            .and_then(|d| d.game_version.as_deref())
+    }
+
+    fn current_addons_dir(&self, flavor: Flavor) -> Option<PathBuf> {
+        self.flavors
+            .iter()
+            .find(|d| d.flavor == flavor)
+            .map(|d| d.addons_dir.clone())
+    }
+
+    fn mismatch_guard_active(&self, flavor: Flavor) -> bool {
+        if !self.config.warn_game_version_mismatch {
+            return false;
+        }
+        let Some(inst) = self.current_game_version(flavor) else {
+            return false;
+        };
+        self.config
+            .ignored_mismatch_versions
+            .get(&flavor)
+            .map(|ig| ig != inst)
+            .unwrap_or(true)
+    }
+
+    /// Gate an update action through the patch-version mismatch modal if any target addon targets
+    /// a WoW patch newer than the installed client version.
+    fn request_update_addons(&mut self, flavor: Flavor, ids: Vec<String>, ctx: egui::Context) {
+        if ids.is_empty() {
+            return;
+        }
+        if self.mismatch_guard_active(flavor) {
+            if let Some(inst_ver) = self.current_game_version(flavor).map(str::to_string) {
+                let mut mismatched: Vec<(String, String)> = Vec::new();
+                let mut safe_ids: Vec<String> = Vec::new();
+                if let Some(list) = self.state.flavors.get(&flavor) {
+                    for id in &ids {
+                        if let Some(a) = list.iter().find(|a| &a.id == id) {
+                            if a.has_game_version_mismatch(Some(&inst_ver)) {
+                                let target = a
+                                    .latest_update
+                                    .as_ref()
+                                    .and_then(|u| u.target_game_version.clone())
+                                    .unwrap_or_else(|| "newer patch".into());
+                                mismatched.push((a.name.clone(), target));
+                            } else {
+                                safe_ids.push(id.clone());
+                            }
+                        }
+                    }
+                }
+                if !mismatched.is_empty() {
+                    self.mismatch_modal = Some((flavor, inst_ver, ids, safe_ids, mismatched));
+                    return;
+                }
+            }
+        }
+        self.spawn_update_addons(flavor, ids, ctx);
+    }
+
+    fn spawn_reinstall_addon(&mut self, flavor: Flavor, addon_id: String, ctx: egui::Context) {
+        self.busy_label = Some("Reinstalling addon…".into());
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = async {
+                let mut engine = WoWForgeEngine::load()?;
+                let msg = engine.reinstall_addon(flavor, &addon_id).await?;
+                let flavors = engine.detected_flavors();
+                let downloads = engine.scan_downloads(flavor);
+                Ok::<_, anyhow::Error>((engine.config, engine.state, flavors, downloads, msg))
+            }
+            .await;
+            match res {
+                Ok((config, state, flavors, downloads, msg)) => {
+                    let _ = tx.send(BgEvent::StateReloaded {
+                        config,
+                        state,
+                        flavors,
+                        downloads,
+                        toast: Some((msg, false)),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::Toast(format!("Reinstall failed: {e}"), true));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_load_categories(&mut self, ctx: egui::Context) {
+        if self.config.curseforge_api_key.trim().is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(engine) = WoWForgeEngine::load() {
+                if let Ok(cats) = engine.browse_categories().await {
+                    let _ = tx.send(BgEvent::CategoriesLoaded(cats));
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn spawn_fetch_funding(&mut self, flavor: Flavor, addon_id: String, ctx: egui::Context) {
+        let key = format!("{}:{}", flavor.cli_name(), addon_id);
+        if !self.funding_requested.insert(key) {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(mut engine) = WoWForgeEngine::load() {
+                let links = engine.fetch_addon_funding_links(flavor, &addon_id).await;
+                if !links.is_empty() {
+                    let _ = tx.send(BgEvent::FundingLoaded {
+                        flavor,
+                        addon_id,
+                        links,
+                    });
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
 
     fn updates_count_for(&self, flavor: Flavor) -> usize {
@@ -651,6 +805,8 @@ impl WoWForgeApp {
         self.searching = true;
         let query = self.browse_query.clone();
         let flavor = self.active_flavor;
+        let category_id = self.browse_category_id;
+        let sort = self.browse_sort;
         let src = match self.browse_source {
             SearchSourceFilter::All => None,
             SearchSourceFilter::CurseForge => Some(ProviderKind::CurseForge),
@@ -661,7 +817,9 @@ impl WoWForgeApp {
         self.rt.spawn(async move {
             let out = async {
                 let engine = WoWForgeEngine::load()?;
-                engine.search(&query, flavor, src).await
+                engine
+                    .search_browse(&query, flavor, src, category_id, sort)
+                    .await
             }
             .await
             .map_err(|e| e.to_string());
@@ -934,6 +1092,20 @@ impl WoWForgeApp {
                         Err(e) => self.set_toast(format!("Search error: {e}"), true),
                     }
                 }
+                BgEvent::CategoriesLoaded(cats) => {
+                    self.browse_categories = cats;
+                }
+                BgEvent::FundingLoaded {
+                    flavor,
+                    addon_id,
+                    links,
+                } => {
+                    if let Some(list) = self.state.flavors.get_mut(&flavor) {
+                        if let Some(a) = list.iter_mut().find(|a| a.id == addon_id) {
+                            a.funding_links = links;
+                        }
+                    }
+                }
                 BgEvent::ChangelogLoaded { title, body } => {
                     self.changelog_modal = Some((title, body));
                 }
@@ -1137,6 +1309,15 @@ impl eframe::App for WoWForgeApp {
                 .clicked()
                 {
                     self.active_tab = Tab::Browse;
+                    if !self.browse_initialized {
+                        self.browse_initialized = true;
+                        if !self.config.curseforge_api_key.trim().is_empty() {
+                            self.spawn_load_categories(ctx.clone());
+                            if self.browse_results.is_empty() {
+                                self.spawn_search(ctx.clone());
+                            }
+                        }
+                    }
                 }
                 let dl_count = self
                     .download_zips
@@ -1665,6 +1846,118 @@ impl eframe::App for WoWForgeApp {
                 self.uri_install_modal = Some((resolved, target_flavor));
             }
         }
+
+        // Floating Patch-Version Mismatch Guard Modal
+        if let Some((m_flavor, inst_ver, all_ids, safe_ids, mismatched)) =
+            self.mismatch_modal.clone()
+        {
+            let mut open = true;
+            let mut action: Option<u8> = None; // 1=skip, 2=update_all, 3=ignore_ver, 4=cancel
+
+            egui::Window::new("WoW Patch Version Mismatch")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_size(Vec2::new(500.0, 260.0))
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} update(s) target a newer WoW patch than your installed {} client ({}).",
+                            mismatched.len(),
+                            m_flavor.label(),
+                            inst_ver
+                        ))
+                        .size(13.0)
+                        .strong()
+                        .color(p.warning),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Updating early during patch week can break addons until your WoW client updates.",
+                        )
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            for (name, target) in &mismatched {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(name)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    pill_badge(
+                                        ui,
+                                        &format!("Targets WoW {target}"),
+                                        p.warning,
+                                        p.warning_bg,
+                                    );
+                                });
+                            }
+                        });
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if tinted_pill_button(
+                            ui,
+                            p,
+                            &format!("Ignore for WoW {inst_ver}"),
+                            p.text_secondary,
+                            p.bg_card_alt,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            action = Some(3);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pill_button(ui, p, "Update Anyway", true, true).clicked() {
+                                action = Some(2);
+                            }
+                            if !safe_ids.is_empty()
+                                && tinted_pill_button(
+                                    ui,
+                                    p,
+                                    &format!("Skip Mismatched ({})", safe_ids.len()),
+                                    p.primary,
+                                    p.primary_bg,
+                                    true,
+                                )
+                                .clicked()
+                            {
+                                action = Some(1);
+                            }
+                            if pill_button(ui, p, "Cancel", false, true).clicked() {
+                                action = Some(4);
+                            }
+                        });
+                    });
+                });
+
+            if !open || action == Some(4) {
+                self.mismatch_modal = None;
+            } else if action == Some(1) {
+                self.mismatch_modal = None;
+                self.spawn_update_addons(m_flavor, safe_ids, ctx.clone());
+            } else if action == Some(2) {
+                self.mismatch_modal = None;
+                self.spawn_update_addons(m_flavor, all_ids, ctx.clone());
+            } else if action == Some(3) {
+                self.config
+                    .ignored_mismatch_versions
+                    .insert(m_flavor, inst_ver);
+                self.save_config_and_state();
+                self.mismatch_modal = None;
+                self.spawn_update_addons(m_flavor, all_ids, ctx.clone());
+            }
+        }
     }
 }
 
@@ -1721,6 +2014,8 @@ impl WoWForgeApp {
                         if resp.clicked() {
                             self.active_flavor = d.flavor;
                             self.expanded_addon = None;
+                            self.selected_addons.clear();
+                            self.confirm_bulk_remove = false;
                             self.refresh_downloads();
                         }
                     }
@@ -1734,6 +2029,10 @@ impl WoWForgeApp {
 
         ui.horizontal(|ui| {
             self.render_flavor_switcher(ui);
+            if let Some(gv) = self.current_game_version(self.active_flavor) {
+                let short_ver: String = gv.split('.').take(3).collect::<Vec<_>>().join(".");
+                pill_badge(ui, &format!("WoW {short_ver}"), p.text_secondary, p.bg_card);
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let direct_ids: Vec<String> = self
@@ -1771,7 +2070,7 @@ impl WoWForgeApp {
                     format!("Update All ({})", direct_ids.len())
                 };
                 if pill_button(ui, p, &upd_label, true, !busy && !direct_ids.is_empty()).clicked() {
-                    self.spawn_update_addons(self.active_flavor, direct_ids, ctx.clone());
+                    self.request_update_addons(self.active_flavor, direct_ids, ctx.clone());
                 }
                 if pill_button(ui, p, "Check Updates", false, !busy).clicked() {
                     self.spawn_check_updates(self.active_flavor, ctx.clone());
@@ -1783,6 +2082,24 @@ impl WoWForgeApp {
                 }
             });
         });
+
+        let provider_warnings = resilience::global_provider_health().active_warnings();
+        if !provider_warnings.is_empty() {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(p.warning_bg)
+                .stroke(Stroke::new(1.0_f32, p.warning))
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("Provider notice: {}", provider_warnings.join(" · ")))
+                            .size(11.5)
+                            .color(p.warning),
+                    );
+                });
+        }
 
         ui.add_space(10.0);
 
@@ -1906,7 +2223,191 @@ impl WoWForgeApp {
             return;
         }
 
+        // Multi-select bulk actions bar (appears whenever >= 1 addon is checked)
+        if !self.selected_addons.is_empty() {
+            let sel_count = self.selected_addons.len();
+            let mut bulk_ignore: Option<bool> = None;
+            let mut bulk_auto: Option<bool> = None;
+            let mut bulk_channel: Option<ReleaseChannel> = None;
+            let mut bulk_remove = false;
+            let mut bulk_clear = false;
+            let mut bulk_select_all = false;
+
+            egui::Frame::new()
+                .fill(p.bg_card_alt)
+                .stroke(Stroke::new(1.0_f32, p.primary))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        pill_badge(
+                            ui,
+                            &format!("{sel_count} selected"),
+                            p.primary,
+                            p.primary_bg,
+                        );
+                        if tinted_pill_button(ui, p, "Select Visible", p.text_secondary, p.bg_card, true)
+                            .clicked()
+                        {
+                            bulk_select_all = true;
+                        }
+                        if tinted_pill_button(ui, p, "Ignore", p.text_secondary, p.bg_card, true)
+                            .clicked()
+                        {
+                            bulk_ignore = Some(true);
+                        }
+                        if tinted_pill_button(ui, p, "Resume", p.text_secondary, p.bg_card, true)
+                            .clicked()
+                        {
+                            bulk_ignore = Some(false);
+                        }
+                        if tinted_pill_button(ui, p, "Auto On", p.success, p.success_bg, true)
+                            .clicked()
+                        {
+                            bulk_auto = Some(true);
+                        }
+                        if tinted_pill_button(ui, p, "Manual Only", p.warning, p.warning_bg, true)
+                            .clicked()
+                        {
+                            bulk_auto = Some(false);
+                        }
+                        for ch in [ReleaseChannel::Stable, ReleaseChannel::Beta, ReleaseChannel::Alpha] {
+                            if tinted_pill_button(ui, p, ch.label(), p.secondary, p.secondary_bg, true)
+                                .clicked()
+                            {
+                                bulk_channel = Some(ch);
+                            }
+                        }
+                        if tinted_pill_button(
+                            ui,
+                            p,
+                            if self.confirm_bulk_remove {
+                                "Confirm Remove Selected"
+                            } else {
+                                "Remove Selected"
+                            },
+                            p.danger,
+                            p.danger_bg,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            if self.confirm_bulk_remove {
+                                bulk_remove = true;
+                                self.confirm_bulk_remove = false;
+                            } else {
+                                self.confirm_bulk_remove = true;
+                            }
+                        }
+                        if tinted_pill_button(ui, p, "Clear", p.text_muted, p.bg_card, true)
+                            .clicked()
+                        {
+                            bulk_clear = true;
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+
+            if bulk_select_all {
+                for a in &addons {
+                    if !a.externally_managed {
+                        self.selected_addons.insert(a.id.clone());
+                    }
+                }
+            }
+            if let Some(ig) = bulk_ignore {
+                let ids = self.selected_addons.clone();
+                if let Some(list) = self.state.flavors.get_mut(&self.active_flavor) {
+                    for a in list.iter_mut() {
+                        if ids.contains(&a.id) && !a.externally_managed {
+                            a.ignored = ig;
+                        }
+                    }
+                }
+                self.save_config_and_state();
+                self.set_toast(
+                    format!(
+                        "{} {} addon(s)",
+                        if ig { "Ignored" } else { "Resumed" },
+                        ids.len()
+                    ),
+                    false,
+                );
+            }
+            if let Some(auto_on) = bulk_auto {
+                let ids = self.selected_addons.clone();
+                if let Some(list) = self.state.flavors.get_mut(&self.active_flavor) {
+                    for a in list.iter_mut() {
+                        if ids.contains(&a.id) && !a.externally_managed {
+                            a.auto_update_disabled = !auto_on;
+                        }
+                    }
+                }
+                self.save_config_and_state();
+                self.set_toast(
+                    format!(
+                        "Set {} addon(s) to {}",
+                        ids.len(),
+                        if auto_on { "Auto-Update On" } else { "Manual Only" }
+                    ),
+                    false,
+                );
+            }
+            if let Some(ch) = bulk_channel {
+                let ids = self.selected_addons.clone();
+                if let Some(list) = self.state.flavors.get_mut(&self.active_flavor) {
+                    for a in list.iter_mut() {
+                        if ids.contains(&a.id) && !a.externally_managed {
+                            a.channel = ch;
+                        }
+                    }
+                }
+                self.save_config_and_state();
+                self.set_toast(
+                    format!("Switched {} addon(s) to {} channel", ids.len(), ch.label()),
+                    false,
+                );
+            }
+            if bulk_remove {
+                let ids: Vec<String> = self.selected_addons.iter().cloned().collect();
+                let mut removed = 0usize;
+                if let Ok(mut engine) = WoWForgeEngine::load() {
+                    for id in &ids {
+                        if engine.remove_addon(self.active_flavor, id).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                    self.state = engine.state;
+                }
+                self.selected_addons.clear();
+                self.expanded_addon = None;
+                self.set_toast(
+                    format!("Removed {removed} addon(s) (SavedVariables untouched)"),
+                    false,
+                );
+            }
+            if bulk_clear {
+                self.selected_addons.clear();
+                self.confirm_bulk_remove = false;
+            }
+        }
+
+        // Precompute installed folder names (lowercase) for missing-dependency checks
+        let installed_folders_lc: HashSet<String> = self
+            .current_addons()
+            .iter()
+            .flat_map(|a| a.folders.iter().map(|f| f.to_ascii_lowercase()))
+            .collect();
+        let installed_game_ver = self
+            .current_game_version(self.active_flavor)
+            .map(str::to_string);
+        let warn_mismatch = self.mismatch_guard_active(self.active_flavor);
+        let active_addons_dir = self.current_addons_dir(self.active_flavor);
+
         let mut do_update: Option<String> = None;
+        let mut do_reinstall: Option<String> = None;
+        let mut do_switch_provider: Option<(String, ProviderKind)> = None;
         let mut do_changelog: Option<InstalledAddon> = None;
         let mut do_versions: Option<InstalledAddon> = None;
         let mut do_set_channel: Option<(String, ReleaseChannel)> = None;
@@ -1915,16 +2416,34 @@ impl WoWForgeApp {
         let mut do_save_github: Option<(String, String)> = None;
         let mut do_remove: Option<String> = None;
         let mut do_open_url: Option<(String, bool)> = None;
+        let mut do_open_folder: Option<PathBuf> = None;
+        let mut do_fetch_funding: Option<String> = None;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for addon in &addons {
+                    let missing_deps = addon.missing_required_deps(&installed_folders_lc);
+                    let has_mismatch = warn_mismatch
+                        && addon.has_game_version_mismatch(installed_game_ver.as_deref());
+
                     compact_card_frame(p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            if !addon.externally_managed {
+                                let mut checked = self.selected_addons.contains(&addon.id);
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked {
+                                        self.selected_addons.insert(addon.id.clone());
+                                    } else {
+                                        self.selected_addons.remove(&addon.id);
+                                    }
+                                    self.confirm_bulk_remove = false;
+                                }
+                            }
+
                             ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(&addon.name)
                                             .size(14.0)
@@ -1960,6 +2479,9 @@ impl WoWForgeApp {
                                             ProviderKind::TukUI => {
                                                 ("TukUI", p.secondary, p.secondary_bg)
                                             }
+                                            ProviderKind::RaiderIO => {
+                                                ("Raider.IO Client", p.teal, p.teal_bg)
+                                            }
                                             ProviderKind::Local => {
                                                 ("Local", p.text_secondary, p.bg_card_alt)
                                             }
@@ -1967,7 +2489,9 @@ impl WoWForgeApp {
                                     };
                                     pill_badge(ui, p_label, p_fg, p_bg);
 
-                                    if addon.ignored {
+                                    if addon.externally_managed {
+                                        pill_badge(ui, "External", p.text_muted, p.bg_card_alt);
+                                    } else if addon.ignored {
                                         pill_badge(ui, "Ignored", p.text_muted, p.bg_card_alt);
                                     } else {
                                         if addon.auto_update_disabled {
@@ -1976,6 +2500,19 @@ impl WoWForgeApp {
                                                 "Manual Only",
                                                 p.text_secondary,
                                                 p.bg_card_alt,
+                                            );
+                                        }
+                                        if has_mismatch {
+                                            let target = addon
+                                                .latest_update
+                                                .as_ref()
+                                                .and_then(|u| u.target_game_version.as_deref())
+                                                .unwrap_or("newer");
+                                            pill_badge(
+                                                ui,
+                                                &format!("Patch {target}"),
+                                                p.warning,
+                                                p.warning_bg,
                                             );
                                         }
                                         if addon.allow_cf_distribution == Some(false)
@@ -1987,6 +2524,15 @@ impl WoWForgeApp {
                                         {
                                             pill_badge(ui, "CF Opt-Out", p.warning, p.warning_bg);
                                         }
+                                    }
+
+                                    if !missing_deps.is_empty() {
+                                        let dep_label = if missing_deps.len() == 1 {
+                                            format!("Missing Dep: {}", missing_deps[0])
+                                        } else {
+                                            format!("{} Missing Deps", missing_deps.len())
+                                        };
+                                        pill_badge(ui, &dep_label, p.danger, p.danger_bg);
                                     }
                                 });
 
@@ -2048,6 +2594,11 @@ impl WoWForgeApp {
                                         self.github_edit_buf =
                                             addon.github_repo.clone().unwrap_or_default();
                                         self.confirm_remove_id = None;
+                                        if addon.funding_links.is_empty()
+                                            && addon.github_repo.is_some()
+                                        {
+                                            do_fetch_funding = Some(addon.id.clone());
+                                        }
                                     }
                                 }
 
@@ -2107,105 +2658,255 @@ impl WoWForgeApp {
                                 ui.add_space(6.0);
                             }
 
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Release Channel:")
-                                        .size(12.0)
-                                        .color(p.text_muted),
-                                );
-                                for ch in [
-                                    ReleaseChannel::Stable,
-                                    ReleaseChannel::Beta,
-                                    ReleaseChannel::Alpha,
-                                ] {
-                                    let sel = addon.channel == ch;
+                            if !addon.required_deps.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Required Dependencies:")
+                                            .size(12.0)
+                                            .color(p.text_muted),
+                                    );
+                                    for dep in &addon.required_deps {
+                                        let is_missing = missing_deps
+                                            .iter()
+                                            .any(|m| m.eq_ignore_ascii_case(dep));
+                                        let (fg, bg) = if is_missing {
+                                            (p.danger, p.danger_bg)
+                                        } else {
+                                            (p.success, p.success_bg)
+                                        };
+                                        let lbl = if is_missing {
+                                            format!("{dep} (missing)")
+                                        } else {
+                                            dep.clone()
+                                        };
+                                        pill_badge(ui, &lbl, fg, bg);
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+
+                            if !addon.externally_managed {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Release Channel:")
+                                            .size(12.0)
+                                            .color(p.text_muted),
+                                    );
+                                    for ch in [
+                                        ReleaseChannel::Stable,
+                                        ReleaseChannel::Beta,
+                                        ReleaseChannel::Alpha,
+                                    ] {
+                                        let sel = addon.channel == ch;
+                                        if tinted_pill_button(
+                                            ui,
+                                            p,
+                                            ch.label(),
+                                            if sel { p.primary } else { p.text_secondary },
+                                            if sel { p.primary_bg } else { p.bg_card_alt },
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            do_set_channel = Some((addon.id.clone(), ch));
+                                        }
+                                    }
+
+                                    let avail_providers = addon.available_providers();
+                                    if avail_providers.len() > 1 {
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new("Provider:")
+                                                .size(12.0)
+                                                .color(p.text_muted),
+                                        );
+                                        for prov in avail_providers {
+                                            let sel = addon.provider == prov;
+                                            if tinted_pill_button(
+                                                ui,
+                                                p,
+                                                prov.label(),
+                                                if sel { p.teal } else { p.text_secondary },
+                                                if sel { p.teal_bg } else { p.bg_card_alt },
+                                                true,
+                                            )
+                                            .clicked()
+                                                && !sel
+                                            {
+                                                do_switch_provider =
+                                                    Some((addon.id.clone(), prov));
+                                            }
+                                        }
+                                    }
+
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new("GitHub Repo:")
+                                            .size(12.0)
+                                            .color(p.text_muted),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.github_edit_buf)
+                                            .hint_text("owner/repo")
+                                            .desired_width(175.0),
+                                    );
                                     if tinted_pill_button(
                                         ui,
                                         p,
-                                        ch.label(),
-                                        if sel { p.primary } else { p.text_secondary },
-                                        if sel { p.primary_bg } else { p.bg_card_alt },
+                                        "Link",
+                                        p.primary,
+                                        p.primary_bg,
                                         true,
                                     )
                                     .clicked()
                                     {
-                                        do_set_channel = Some((addon.id.clone(), ch));
+                                        do_save_github = Some((
+                                            addon.id.clone(),
+                                            self.github_edit_buf.clone(),
+                                        ));
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+
+                            // Folder quick-open row + Support Author funding links
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(ref base_dir) = active_addons_dir {
+                                    if addon.folders.len() <= 1 {
+                                        if tinted_pill_button(
+                                            ui,
+                                            p,
+                                            "Open Folder ↗",
+                                            p.text_secondary,
+                                            p.bg_card_alt,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            do_open_folder =
+                                                Some(base_dir.join(&addon.primary_folder));
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Folders:")
+                                                .size(12.0)
+                                                .color(p.text_muted),
+                                        );
+                                        for folder in addon.folders.iter().take(6) {
+                                            if tinted_pill_button(
+                                                ui,
+                                                p,
+                                                &format!("{folder} ↗"),
+                                                p.text_secondary,
+                                                p.bg_card_alt,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                do_open_folder = Some(base_dir.join(folder));
+                                            }
+                                        }
+                                        if addon.folders.len() > 6 {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "+{} more",
+                                                    addon.folders.len() - 6
+                                                ))
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                            );
+                                        }
                                     }
                                 }
 
-                                ui.add_space(12.0);
-                                ui.label(
-                                    RichText::new("GitHub Repo:").size(12.0).color(p.text_muted),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.github_edit_buf)
-                                        .hint_text("owner/repo")
-                                        .desired_width(180.0),
-                                );
-                                if tinted_pill_button(
-                                    ui,
-                                    p,
-                                    "Link",
-                                    p.primary,
-                                    p.primary_bg,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    do_save_github =
-                                        Some((addon.id.clone(), self.github_edit_buf.clone()));
+                                if !addon.funding_links.is_empty() {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new("Support Author:")
+                                            .size(12.0)
+                                            .color(p.text_muted),
+                                    );
+                                    for fl in &addon.funding_links {
+                                        if tinted_pill_button(
+                                            ui,
+                                            p,
+                                            &format!("{} ↗", fl.platform),
+                                            p.success,
+                                            p.success_bg,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            do_open_url = Some((fl.url.clone(), false));
+                                        }
+                                    }
                                 }
                             });
 
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                let mut auto_on = !addon.auto_update_disabled;
-                                if capsule_toggle(ui, p, &mut auto_on).changed() {
-                                    do_toggle_auto = Some(addon.id.clone());
-                                }
-                                ui.label(
-                                    RichText::new(if auto_on {
-                                        "Auto-Update: On"
-                                    } else {
-                                        "Auto-Update: Off (Manual Only)"
-                                    })
-                                    .size(12.0)
-                                    .color(if auto_on {
-                                        p.text_primary
-                                    } else {
-                                        p.warning
-                                    }),
-                                );
+                            ui.horizontal_wrapped(|ui| {
+                                if !addon.externally_managed {
+                                    let mut auto_on = !addon.auto_update_disabled;
+                                    if capsule_toggle(ui, p, &mut auto_on).changed() {
+                                        do_toggle_auto = Some(addon.id.clone());
+                                    }
+                                    ui.label(
+                                        RichText::new(if auto_on {
+                                            "Auto-Update: On"
+                                        } else {
+                                            "Auto-Update: Off (Manual Only)"
+                                        })
+                                        .size(12.0)
+                                        .color(if auto_on {
+                                            p.text_primary
+                                        } else {
+                                            p.warning
+                                        }),
+                                    );
 
-                                ui.add_space(12.0);
-                                if tinted_pill_button(
-                                    ui,
-                                    p,
-                                    "Versions",
-                                    p.primary,
-                                    p.primary_bg,
-                                    !busy,
-                                )
-                                .clicked()
-                                {
-                                    do_versions = Some(addon.clone());
-                                }
+                                    ui.add_space(10.0);
+                                    if tinted_pill_button(
+                                        ui,
+                                        p,
+                                        "Reinstall",
+                                        p.teal,
+                                        p.teal_bg,
+                                        !busy && addon.provider != ProviderKind::Local,
+                                    )
+                                    .clicked()
+                                    {
+                                        do_reinstall = Some(addon.id.clone());
+                                    }
 
-                                if tinted_pill_button(
-                                    ui,
-                                    p,
-                                    if addon.ignored {
-                                        "Resume Updates"
-                                    } else {
-                                        "Ignore Updates"
-                                    },
-                                    p.text_secondary,
-                                    p.bg_card_alt,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    do_toggle_ignore = Some(addon.id.clone());
+                                    if tinted_pill_button(
+                                        ui,
+                                        p,
+                                        "Versions",
+                                        p.primary,
+                                        p.primary_bg,
+                                        !busy,
+                                    )
+                                    .clicked()
+                                    {
+                                        do_versions = Some(addon.clone());
+                                    }
+
+                                    if tinted_pill_button(
+                                        ui,
+                                        p,
+                                        if addon.ignored {
+                                            "Resume Updates"
+                                        } else {
+                                            "Ignore Updates"
+                                        },
+                                        p.text_secondary,
+                                        p.bg_card_alt,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        do_toggle_ignore = Some(addon.id.clone());
+                                    }
                                 }
 
                                 if let Some(ref web) = addon.website_url {
@@ -2256,7 +2957,34 @@ impl WoWForgeApp {
             });
 
         if let Some(id) = do_update {
-            self.spawn_update_addons(self.active_flavor, vec![id], ctx.clone());
+            self.request_update_addons(self.active_flavor, vec![id], ctx.clone());
+        }
+        if let Some(id) = do_reinstall {
+            self.spawn_reinstall_addon(self.active_flavor, id, ctx.clone());
+        }
+        if let Some((id, next_prov)) = do_switch_provider {
+            match WoWForgeEngine::load()
+                .and_then(|mut e| e.switch_addon_provider(self.active_flavor, &id, next_prov))
+            {
+                Ok(msg) => {
+                    if let Some(list) = self.state.flavors.get_mut(&self.active_flavor) {
+                        if let Some(a) = list.iter_mut().find(|a| a.id == id) {
+                            a.provider = next_prov;
+                            a.latest_update = None;
+                        }
+                    }
+                    self.set_toast(msg, false);
+                }
+                Err(e) => self.set_toast(format!("Switch provider failed: {e}"), true),
+            }
+        }
+        if let Some(id) = do_fetch_funding {
+            self.spawn_fetch_funding(self.active_flavor, id, ctx.clone());
+        }
+        if let Some(folder_path) = do_open_folder {
+            if let Err(e) = open::that(&folder_path) {
+                self.set_toast(format!("Failed to open {}: {e}", folder_path.display()), true);
+            }
         }
         if let Some(addon) = do_changelog {
             self.spawn_changelog(addon, ctx.clone());
@@ -2398,24 +3126,42 @@ impl WoWForgeApp {
         }
 
         let mut trigger_search = false;
+        // Row 1: Search / direct URL input
         ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 150.0).clamp(280.0, 620.0);
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.browse_query)
                     .hint_text("Search or paste URL (GitHub, WoWI, CF, curseforge://, .zip) or cf:<id>…")
-                    .desired_width(450.0)
+                    .desired_width(input_w)
                     .margin(Margin::symmetric(12, 7)),
             );
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 trigger_search = true;
             }
-            if pill_button(ui, p, "Search", true, !self.searching).clicked() {
+            if pill_button(
+                ui,
+                p,
+                if self.browse_query.trim().is_empty() {
+                    "Browse Popular"
+                } else {
+                    "Search"
+                },
+                true,
+                !self.searching,
+            )
+            .clicked()
+            {
                 trigger_search = true;
             }
             if self.searching {
                 ui.spinner();
             }
+        });
 
-            ui.add_space(8.0);
+        ui.add_space(8.0);
+
+        // Row 2: Source filter pills + Category dropdown + Sort dropdown
+        ui.horizontal(|ui| {
             for (src, label) in [
                 (SearchSourceFilter::All, "All"),
                 (SearchSourceFilter::CurseForge, "CurseForge"),
@@ -2434,8 +3180,73 @@ impl WoWForgeApp {
                 .clicked()
                 {
                     self.browse_source = src;
+                    if matches!(src, SearchSourceFilter::WoWInterface | SearchSourceFilter::TukUI) {
+                        self.browse_category_id = None;
+                    }
+                    trigger_search = true;
                 }
             }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Sort dropdown
+                egui::ComboBox::from_id_salt("browse_sort_combo")
+                    .selected_text(format!("Sort: {}", self.browse_sort.label()))
+                    .width(155.0)
+                    .show_ui(ui, |ui| {
+                        for sort_opt in [
+                            BrowseSort::Popularity,
+                            BrowseSort::TotalDownloads,
+                            BrowseSort::LastUpdated,
+                        ] {
+                            if ui
+                                .selectable_value(&mut self.browse_sort, sort_opt, sort_opt.label())
+                                .changed()
+                            {
+                                trigger_search = true;
+                            }
+                        }
+                    });
+
+                // Category dropdown (CurseForge WoW addon categories)
+                if !self.browse_categories.is_empty() {
+                    ui.add_space(6.0);
+                    let selected_cat_label = self
+                        .browse_category_id
+                        .and_then(|cid| {
+                            self.browse_categories
+                                .iter()
+                                .find(|c| c.id == cid)
+                                .map(|c| c.name.clone())
+                        })
+                        .unwrap_or_else(|| "All Categories".into());
+
+                    let cats = self.browse_categories.clone();
+                    egui::ComboBox::from_id_salt("browse_category_combo")
+                        .selected_text(format!("Category: {selected_cat_label}"))
+                        .width(210.0)
+                        .height(320.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(self.browse_category_id.is_none(), "All Categories")
+                                .clicked()
+                            {
+                                if self.browse_category_id.is_some() {
+                                    self.browse_category_id = None;
+                                    trigger_search = true;
+                                }
+                            }
+                            ui.separator();
+                            for cat in cats {
+                                let is_sel = self.browse_category_id == Some(cat.id);
+                                if ui.selectable_label(is_sel, &cat.name).clicked() {
+                                    self.browse_category_id = Some(cat.id);
+                                    self.browse_source = SearchSourceFilter::CurseForge;
+                                    trigger_search = true;
+                                }
+                            }
+                        });
+                }
+            });
         });
 
         if trigger_search {
@@ -2497,11 +3308,27 @@ impl WoWForgeApp {
                                         ProviderKind::GitHub => (p.primary, p.primary_bg),
                                         ProviderKind::WoWInterface => (p.teal, p.teal_bg),
                                         ProviderKind::TukUI => (p.secondary, p.secondary_bg),
+                                        ProviderKind::RaiderIO => (p.teal, p.teal_bg),
                                         ProviderKind::Local => (p.text_secondary, p.bg_card_alt),
                                     };
                                     pill_badge(ui, item.provider.label(), fg, bg);
                                     if !item.allow_distribution && item.github_repo.is_none() {
                                         pill_badge(ui, "CF Opt-Out", p.warning, p.warning_bg);
+                                    }
+                                    if !item.required_dependency_cf_ids.is_empty() {
+                                        let n = item.required_dependency_cf_ids.len();
+                                        pill_badge(
+                                            ui,
+                                            &format!(
+                                                "+{n} req. dep{}",
+                                                if n == 1 { "" } else { "s" }
+                                            ),
+                                            p.teal,
+                                            p.teal_bg,
+                                        );
+                                    }
+                                    if let Some(cat) = item.categories.first() {
+                                        pill_badge(ui, cat, p.text_muted, p.bg_card_alt);
                                     }
                                 });
                                 ui.label(
@@ -2972,6 +3799,9 @@ impl WoWForgeApp {
                     for d in &self.flavors {
                         ui.horizontal(|ui| {
                             pill_badge(ui, d.flavor.label(), p.secondary, p.secondary_bg);
+                            if let Some(ref gv) = d.game_version {
+                                pill_badge(ui, &format!("v{gv}"), p.teal, p.teal_bg);
+                            }
                             ui.label(
                                 RichText::new(d.addons_dir.display().to_string())
                                     .size(12.0)
@@ -3559,6 +4389,84 @@ impl WoWForgeApp {
                                 .size(12.5)
                                 .color(p.text_primary),
                         );
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if capsule_toggle(ui, p, &mut self.config.enable_companion_addon).changed()
+                        {
+                            self.save_config_and_state();
+                            if let Ok(engine) = WoWForgeEngine::load() {
+                                let n = engine.sync_companion_for_all_flavors();
+                                let msg = if self.config.enable_companion_addon {
+                                    format!(
+                                        "Enabled WoWForge_Companion in-game alert addon across {n} flavor(s) — type /wowforge in-game"
+                                    )
+                                } else {
+                                    format!("Removed WoWForge_Companion from {n} flavor(s)")
+                                };
+                                self.set_toast(msg, false);
+                            }
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "In-game Companion Addon (WoWForge_Companion) for login update alerts",
+                                )
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Writes a tiny generated data addon into Interface/AddOns/ so WoW prints pending updates in chat on login (or via /wowforge).",
+                                )
+                                .size(11.5)
+                                .color(p.text_muted),
+                            );
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if capsule_toggle(ui, p, &mut self.config.warn_game_version_mismatch)
+                            .changed()
+                        {
+                            self.save_config_and_state();
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Patch-version mismatch guard (warn before updating for newer WoW patches)",
+                                )
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Uses Battle.net product.db / .build.info to hold early patch-week addon updates until your WoW client matches.",
+                                )
+                                .size(11.5)
+                                .color(p.text_muted),
+                            );
+                        });
+                        if !self.config.ignored_mismatch_versions.is_empty() {
+                            if tinted_pill_button(
+                                ui,
+                                p,
+                                "Reset Silenced",
+                                p.text_secondary,
+                                p.bg_card_alt,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.config.ignored_mismatch_versions.clear();
+                                self.save_config_and_state();
+                                self.set_toast("Cleared ignored patch-mismatch versions", false);
+                            }
+                        }
                     });
 
                     #[cfg(target_os = "windows")]

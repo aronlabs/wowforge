@@ -1,8 +1,8 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use wowforge_core::model::{Flavor, ProviderKind};
-use wowforge_core::providers::curseforge::CurseForgeClient;
+use wowforge_core::model::{BrowseSort, Flavor, ProviderKind};
+use wowforge_core::providers::curseforge::{required_cf_dep_ids, CurseForgeClient};
 use wowforge_core::providers::github::GitHubClient;
 use wowforge_core::providers::tukui::TukuiClient;
 use wowforge_core::providers::wowi::WowiClient;
@@ -40,14 +40,41 @@ enum Cmd {
         flavor: Option<String>,
         /// Specific addon name or id (omit to update all)
         addon: Option<String>,
+        /// Update even when an addon targets a newer WoW patch than installed
+        #[arg(long)]
+        force: bool,
     },
-    /// Search addons across CurseForge, WoWInterface, TukUI, or inspect a GitHub owner/repo
+    /// Cleanly reinstall an installed addon without touching WTF/SavedVariables
+    Reinstall {
+        addon: String,
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+    },
+    /// Switch an addon's primary update provider (curseforge, github, wowi, tukui)
+    SwitchProvider {
+        addon: String,
+        provider: String,
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+    },
+    /// Enable or disable the in-game WoWForge_Companion update-alert addon (on|off)
+    Companion {
+        /// "on" or "off"
+        mode: String,
+    },
+    /// List CurseForge WoW addon categories (for use with `search --category <id>`)
+    Categories,
+    /// Search addons across CurseForge, WoWInterface, TukUI, browse popular/categories, or inspect a GitHub owner/repo
     Search {
-        query: String,
+        /// Optional search query or URL (omit to browse popular addons)
+        query: Option<String>,
         #[arg(long, default_value = "retail")]
         flavor: String,
         #[arg(long)]
         source: Option<String>,
+        /// Optional CurseForge category ID
+        #[arg(long)]
+        category: Option<u32>,
     },
     /// Install an addon by `cf:<id>`, `gh:<owner/repo>`, `wowi:<id>`, `tukui:<slug>`, URL, `curseforge://` URI, or local `.zip`
     Install {
@@ -168,6 +195,7 @@ async fn main() -> Result<()> {
                         serde_json::json!({
                             "flavor": d.flavor.cli_name(),
                             "label": d.flavor.label(),
+                            "game_version": d.game_version,
                             "path": d.addons_dir,
                             "addons": list.len(),
                             "updates": updates,
@@ -191,12 +219,18 @@ async fn main() -> Result<()> {
                         .iter()
                         .filter(|a| a.allow_cf_distribution == Some(false))
                         .count();
+                    let ver_tag = d
+                        .game_version
+                        .as_deref()
+                        .map(|v| format!(" (WoW {v})"))
+                        .unwrap_or_default();
                     println!(
-                        "  {:12} | {:3} addons ({} updates, {} CF opt-out) | {}",
+                        "  {:12} | {:3} addons ({} updates, {} CF opt-out){} | {}",
                         d.flavor.label(),
                         list.len(),
                         updates,
                         opt_out,
+                        ver_tag,
                         d.addons_dir.display()
                     );
                 }
@@ -215,6 +249,7 @@ async fn main() -> Result<()> {
         Cmd::Check { flavor } => {
             for f in resolve_flavors(&engine, flavor.as_deref())? {
                 let count = engine.check_updates(f).await?;
+                let inst_ver = engine.installed_game_version_for(f);
                 println!("=== {} ({count} updates) ===", f.label());
                 if let Some(list) = engine.state.flavors.get(&f) {
                     for a in list.iter().filter(|a| a.has_update()) {
@@ -228,17 +263,35 @@ async fn main() -> Result<()> {
                         } else {
                             "BROWSER (CF opt-out)".into()
                         };
+                        let mismatch_tag = if a.has_game_version_mismatch(inst_ver.as_deref()) {
+                            format!(
+                                " [PATCH MISMATCH: targets {}]",
+                                u.target_game_version.as_deref().unwrap_or("newer")
+                            )
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "  {:32} {} -> {}  [{}]",
-                            a.name, a.version, u.latest_version, mode
+                            "  {:32} {} -> {}  [{}]{}",
+                            a.name, a.version, u.latest_version, mode, mismatch_tag
                         );
                     }
                 }
             }
+            for warn in wowforge_core::resilience::global_provider_health().active_warnings() {
+                eprintln!("  [WARN] {warn}");
+            }
         }
-        Cmd::Update { flavor, addon } => {
+        Cmd::Update {
+            flavor,
+            addon,
+            force,
+        } => {
             for f in resolve_flavors(&engine, flavor.as_deref())? {
                 engine.check_updates(f).await?;
+                let guard = !force && engine.should_warn_mismatch(f);
+                let inst_ver = engine.installed_game_version_for(f);
+                let mut skipped_mismatch = 0usize;
                 let targets: Vec<String> = engine
                     .state
                     .flavors
@@ -246,7 +299,7 @@ async fn main() -> Result<()> {
                     .map(|list| {
                         list.iter()
                             .filter(|a| {
-                                a.has_update()
+                                let eligible = a.has_update()
                                     && a.latest_update
                                         .as_ref()
                                         .and_then(|u| u.download_url.as_ref())
@@ -258,13 +311,24 @@ async fn main() -> Result<()> {
                                                 || a.primary_folder.eq_ignore_ascii_case(q)
                                         }
                                         None => true,
-                                    }
+                                    };
+                                if eligible && guard && a.has_game_version_mismatch(inst_ver.as_deref()) {
+                                    skipped_mismatch += 1;
+                                    return false;
+                                }
+                                eligible
                             })
                             .map(|a| a.id.clone())
                             .collect()
                     })
                     .unwrap_or_default();
 
+                if skipped_mismatch > 0 {
+                    eprintln!(
+                        "{}: skipped {skipped_mismatch} addon(s) targeting a newer WoW patch (pass --force to update anyway).",
+                        f.label()
+                    );
+                }
                 if targets.is_empty() {
                     println!("{}: no direct updates to install.", f.label());
                     continue;
@@ -277,10 +341,85 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Reinstall { addon, flavor } => {
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            let target_id = engine
+                .state
+                .flavors
+                .get(&f)
+                .and_then(|list| {
+                    list.iter().find(|a| {
+                        a.id.eq_ignore_ascii_case(&addon)
+                            || a.name.eq_ignore_ascii_case(&addon)
+                            || a.primary_folder.eq_ignore_ascii_case(&addon)
+                    })
+                })
+                .map(|a| a.id.clone())
+                .with_context(|| format!("Addon '{addon}' not found in {}", f.label()))?;
+            let msg = engine.reinstall_addon(f, &target_id).await?;
+            println!("{msg}");
+        }
+        Cmd::SwitchProvider {
+            addon,
+            provider,
+            flavor,
+        } => {
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            let next = match provider.to_ascii_lowercase().as_str() {
+                "cf" | "curseforge" => ProviderKind::CurseForge,
+                "gh" | "github" => ProviderKind::GitHub,
+                "wowi" | "wowinterface" => ProviderKind::WoWInterface,
+                "tukui" | "elvui" => ProviderKind::TukUI,
+                _ => bail!("Unknown provider '{provider}' (use curseforge, github, wowi, or tukui)"),
+            };
+            let target_id = engine
+                .state
+                .flavors
+                .get(&f)
+                .and_then(|list| {
+                    list.iter().find(|a| {
+                        a.id.eq_ignore_ascii_case(&addon)
+                            || a.name.eq_ignore_ascii_case(&addon)
+                            || a.primary_folder.eq_ignore_ascii_case(&addon)
+                    })
+                })
+                .map(|a| a.id.clone())
+                .with_context(|| format!("Addon '{addon}' not found in {}", f.label()))?;
+            let msg = engine.switch_addon_provider(f, &target_id, next)?;
+            println!("{msg}");
+        }
+        Cmd::Companion { mode } => {
+            let enable = match mode.to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" | "enable" => true,
+                "off" | "false" | "0" | "disable" => false,
+                _ => bail!("Expected 'on' or 'off'"),
+            };
+            engine.config.enable_companion_addon = enable;
+            engine.config.save()?;
+            let n = engine.sync_companion_for_all_flavors();
+            if enable {
+                println!(
+                    "Enabled WoWForge_Companion across {n} flavor(s). Type /wowforge in-game to see pending updates."
+                );
+            } else {
+                println!("Removed WoWForge_Companion from {n} flavor(s).");
+            }
+        }
+        Cmd::Categories => {
+            let cats = engine.browse_categories().await?;
+            if cats.is_empty() {
+                println!("No categories returned (is your CurseForge API key configured?).");
+            } else {
+                for c in cats {
+                    println!("  {:5} | {}", c.id, c.name);
+                }
+            }
+        }
         Cmd::Search {
             query,
             flavor,
             source,
+            category,
         } => {
             let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
             let src = match source.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
@@ -289,7 +428,10 @@ async fn main() -> Result<()> {
                 Some("tukui" | "elvui") => Some(ProviderKind::TukUI),
                 _ => None,
             };
-            let results = engine.search(&query, f, src).await?;
+            let q = query.unwrap_or_default();
+            let results = engine
+                .search_browse(&q, f, src, category, BrowseSort::Popularity)
+                .await?;
             if results.is_empty() {
                 println!("No results found.");
             } else {
@@ -353,6 +495,9 @@ async fn main() -> Result<()> {
                     direct_download_url: det.download_uri,
                     file_name: det.file_name,
                     file_id: Some(wid),
+                    required_dependency_cf_ids: Vec::new(),
+                    funding_links: Vec::new(),
+                    categories: Vec::new(),
                 };
                 let msg = engine.install_search_result(f, &item).await?;
                 println!("{msg}");
@@ -410,6 +555,13 @@ async fn main() -> Result<()> {
                     direct_download_url: if allow_dist { best.download_url.clone() } else { None },
                     file_name: Some(best.file_name.clone()),
                     file_id: Some(best.id),
+                    required_dependency_cf_ids: required_cf_dep_ids(&best),
+                    funding_links: Vec::new(),
+                    categories: m
+                        .categories
+                        .as_ref()
+                        .map(|cs| cs.iter().map(|c| c.name.clone()).collect())
+                        .unwrap_or_default(),
                 };
                 let msg = engine.install_search_result(f, &item).await?;
                 println!("{msg}");

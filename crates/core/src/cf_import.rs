@@ -191,6 +191,10 @@ pub fn import_from_curseforge() -> BTreeMap<Flavor, Vec<InstalledAddon>> {
                 allow_cf_distribution: a.allow_mod_distribution,
                 installed_at: a.date_installed,
                 file_name_on_disk: file_name,
+                required_deps: Vec::new(),
+                category: None,
+                funding_links: Vec::new(),
+                externally_managed: false,
                 latest_update: None,
             });
         }

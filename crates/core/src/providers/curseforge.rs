@@ -1,10 +1,14 @@
 use crate::model::{
-    AddonUpdate, AddonVersionEntry, Flavor, ProviderKind, ReleaseChannel, SearchResult,
+    AddonCategory, AddonUpdate, AddonVersionEntry, BrowseSort, Flavor, ProviderKind,
+    ReleaseChannel, SearchResult,
 };
+use crate::product_db::parse_version_tuple;
+use crate::resilience::global_provider_health;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 const CF_BASE: &str = "https://api.curseforge.com/v1";
 const WOW_GAME_ID: u32 = 1;
@@ -26,8 +30,27 @@ pub struct CfMod {
     pub allow_mod_distribution: Option<bool>,
     pub links: Option<CfLinks>,
     pub authors: Option<Vec<CfAuthor>>,
+    pub categories: Option<Vec<CfCategory>>,
     pub latest_files: Option<Vec<CfFile>>,
     pub latest_files_indexes: Option<Vec<CfFileIndex>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CfCategory {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub slug: String,
+    pub parent_category_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CfFileDependency {
+    pub mod_id: u32,
+    /// CurseForge FileRelationType: 1=EmbeddedLibrary, 2=OptionalDependency, 3=RequiredDependency, 4=Tool, 5=Incompatible, 6=Include
+    pub relation_type: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,7 +77,11 @@ pub struct CfFile {
     pub download_url: Option<String>,
     pub game_versions: Option<Vec<String>>,
     pub sortable_game_versions: Option<Vec<CfSortableVersion>>,
+    #[serde(default)]
+    pub dependencies: Option<Vec<CfFileDependency>>,
 }
+
+static CF_CATEGORY_CACHE: OnceLock<Mutex<Option<Vec<AddonCategory>>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,10 +164,13 @@ impl<'a> CurseForgeClient<'a> {
         if !self.is_configured() || mod_ids.is_empty() {
             return Ok(HashMap::new());
         }
+        if let Err(msg) = global_provider_health().check_allowed(ProviderKind::CurseForge) {
+            bail!("{msg}");
+        }
         let mut out = HashMap::new();
         for chunk in mod_ids.chunks(50) {
             let url = format!("{CF_BASE}/mods");
-            let resp = self
+            let resp = match self
                 .client
                 .post(&url)
                 .header("x-api-key", self.api_key.trim())
@@ -149,16 +179,74 @@ impl<'a> CurseForgeClient<'a> {
                 .json(&ModsBatchBody { mod_ids: chunk })
                 .send()
                 .await
-                .context("CurseForge batch mods request failed")?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    global_provider_health()
+                        .record_failure(ProviderKind::CurseForge, e.to_string());
+                    return Err(e).context("CurseForge batch mods request failed");
+                }
+            };
+            if resp.status().as_u16() == 429 {
+                global_provider_health().record_rate_limit(ProviderKind::CurseForge, None);
+                bail!("CurseForge API rate limit reached");
+            }
+            if resp.status().is_server_error() {
+                let status = resp.status();
+                global_provider_health()
+                    .record_failure(ProviderKind::CurseForge, format!("HTTP {status}"));
+                bail!("CurseForge /v1/mods failed (HTTP {status})");
+            }
             if !resp.status().is_success() {
                 bail!("CurseForge /v1/mods failed (HTTP {})", resp.status());
             }
+            global_provider_health().record_success(ProviderKind::CurseForge);
             let env: CfEnvelope<Vec<CfMod>> = resp.json().await?;
             for m in env.data {
                 out.insert(m.id, m);
             }
         }
         Ok(out)
+    }
+
+    /// Fetch and cache WoW addon categories (`classId = 1`).
+    pub async fn get_categories(&self) -> Result<Vec<AddonCategory>> {
+        if !self.is_configured() {
+            return Ok(Vec::new());
+        }
+        let cache = CF_CATEGORY_CACHE.get_or_init(|| Mutex::new(None));
+        if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Ok(cached);
+        }
+        if let Err(msg) = global_provider_health().check_allowed(ProviderKind::CurseForge) {
+            bail!("{msg}");
+        }
+        let url = format!("{CF_BASE}/categories?gameId={WOW_GAME_ID}&classId={WOW_ADDONS_CLASS_ID}");
+        let resp = self
+            .client
+            .get(&url)
+            .header("x-api-key", self.api_key.trim())
+            .header("Accept", "application/json")
+            .header("User-Agent", format!("wowforge/{}", crate::self_update::CURRENT_VERSION))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("CurseForge categories failed (HTTP {})", resp.status());
+        }
+        let env: CfEnvelope<Vec<CfCategory>> = resp.json().await?;
+        let mut cats: Vec<AddonCategory> = env
+            .data
+            .into_iter()
+            .filter(|c| c.parent_category_id == Some(WOW_ADDONS_CLASS_ID) || c.parent_category_id.is_none())
+            .map(|c| AddonCategory {
+                id: c.id,
+                name: c.name,
+                slug: c.slug,
+            })
+            .collect();
+        cats.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(cats.clone());
+        Ok(cats)
     }
 
     /// Fetch files for a single mod filtered by flavor's `gameVersionTypeId`.
@@ -292,6 +380,17 @@ impl<'a> CurseForgeClient<'a> {
             direct_download_url: download_url,
             file_name: best_file.as_ref().map(|f| f.file_name.clone()),
             file_id: best_file.as_ref().map(|f| f.id),
+            required_dependency_cf_ids: best_file
+                .as_ref()
+                .map(required_cf_dep_ids)
+                .unwrap_or_default(),
+            funding_links: Vec::new(),
+            categories: m
+                .categories
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| c.name)
+                .collect(),
         }))
     }
 
@@ -403,8 +502,25 @@ impl<'a> CurseForgeClient<'a> {
         flavor: Flavor,
         page_size: u32,
     ) -> Result<Vec<SearchResult>> {
+        self.search_browse(query, flavor, None, BrowseSort::Popularity, page_size)
+            .await
+    }
+
+    /// Search or browse CurseForge WoW addons with optional category filter and sort order.
+    /// Empty `query` returns popular / featured addons for `flavor` (and `category_id` if set).
+    pub async fn search_browse(
+        &self,
+        query: &str,
+        flavor: Flavor,
+        category_id: Option<u32>,
+        sort: BrowseSort,
+        page_size: u32,
+    ) -> Result<Vec<SearchResult>> {
         if !self.is_configured() {
             return Ok(Vec::new());
+        }
+        if let Err(msg) = global_provider_health().check_allowed(ProviderKind::CurseForge) {
+            bail!("{msg}");
         }
         let mut req = self
             .client
@@ -416,18 +532,33 @@ impl<'a> CurseForgeClient<'a> {
                 ("gameId", WOW_GAME_ID.to_string()),
                 ("classId", WOW_ADDONS_CLASS_ID.to_string()),
                 ("gameVersionTypeId", flavor.curseforge_type_id().to_string()),
-                ("sortField", "2".to_string()), // Popularity
+                ("sortField", sort.curseforge_sort_field().to_string()),
                 ("sortOrder", "desc".to_string()),
                 ("pageSize", page_size.to_string()),
             ]);
+        if let Some(cid) = category_id {
+            req = req.query(&[("categoryId", cid.to_string())]);
+        }
         if !query.trim().is_empty() {
             req = req.query(&[("searchFilter", query.trim())]);
         }
 
-        let resp = req.send().await?;
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                global_provider_health()
+                    .record_failure(ProviderKind::CurseForge, e.to_string());
+                return Err(e.into());
+            }
+        };
+        if resp.status().as_u16() == 429 {
+            global_provider_health().record_rate_limit(ProviderKind::CurseForge, None);
+            bail!("CurseForge API rate limit reached");
+        }
         if !resp.status().is_success() {
             bail!("CurseForge search failed (HTTP {})", resp.status());
         }
+        global_provider_health().record_success(ProviderKind::CurseForge);
         let env: CfEnvelope<Vec<CfMod>> = resp.json().await?;
         let mut results = Vec::with_capacity(env.data.len());
         for m in env.data {
@@ -484,6 +615,17 @@ impl<'a> CurseForgeClient<'a> {
                 direct_download_url: download_url,
                 file_name: best_file.as_ref().map(|f| f.file_name.clone()),
                 file_id: best_file.as_ref().map(|f| f.id),
+                required_dependency_cf_ids: best_file
+                    .as_ref()
+                    .map(required_cf_dep_ids)
+                    .unwrap_or_default(),
+                funding_links: Vec::new(),
+                categories: m
+                    .categories
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| c.name)
+                    .collect(),
             });
         }
         Ok(results)
@@ -530,9 +672,57 @@ pub fn pick_best_cf_file(
     matching.first().copied().cloned()
 }
 
+/// Extract required CurseForge dependency mod IDs (`relationType == 3`) from a file record.
+pub fn required_cf_dep_ids(file: &CfFile) -> Vec<u32> {
+    let mut out = Vec::new();
+    if let Some(ref deps) = file.dependencies {
+        for d in deps {
+            if d.relation_type == 3 && !out.contains(&d.mod_id) {
+                out.push(d.mod_id);
+            }
+        }
+    }
+    out
+}
+
+/// Extract the minimum required WoW patch version matching `flavor` from a CurseForge file record.
+/// For multi-patch files (e.g. `["12.1.5", "12.2.0"]`), returns the LOWEST supported patch in that
+/// flavor so a dual-compatible file does NOT falsely trigger a mismatch warning on `12.1.5`.
+pub fn target_game_version_for_flavor(file: &CfFile, flavor: Flavor) -> Option<String> {
+    let target_type = flavor.curseforge_type_id();
+    let prefixes = flavor.version_prefixes();
+    let mut versions: Vec<(String, (u32, u32, u32))> = Vec::new();
+
+    if let Some(ref svs) = file.sortable_game_versions {
+        for sv in svs {
+            if sv.game_version_type_id == Some(target_type) {
+                if let Some(ref name) = sv.game_version_name {
+                    if let Some(tup) = parse_version_tuple(name) {
+                        versions.push((name.clone(), tup));
+                    }
+                }
+            }
+        }
+    }
+    if versions.is_empty() {
+        if let Some(ref gvs) = file.game_versions {
+            for v in gvs {
+                if prefixes.iter().any(|p| v.starts_with(p)) {
+                    if let Some(tup) = parse_version_tuple(v) {
+                        versions.push((v.clone(), tup));
+                    }
+                }
+            }
+        }
+    }
+    versions.sort_by_key(|(_, tup)| *tup);
+    versions.into_iter().next().map(|(s, _)| s)
+}
+
 pub fn build_cf_update(
     cf_mod: &CfMod,
     best_file: &CfFile,
+    flavor: Flavor,
     installed_file_id: Option<u32>,
     installed_version: &str,
 ) -> AddonUpdate {
@@ -576,6 +766,7 @@ pub fn build_cf_update(
         } else {
             None
         },
+        target_game_version: target_game_version_for_flavor(best_file, flavor),
     }
 }
 

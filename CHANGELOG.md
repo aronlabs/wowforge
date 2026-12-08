@@ -2,6 +2,32 @@
 
 > **Early-stage notice:** WoWForge is still very early and built/maintained in my free time — please do not expect constant updates.
 
+## v0.4.0 — 2026-12-08
+
+### Added
+- **GitHub `release.json` parsing & rate-limit handling:**
+  - Parses BigWigsMods/packager `release.json` assets on GitHub Releases for exact flavor (`mainline`, `forever`, `classic`, `bcc`, `mists`, `cata`, `wrath`), non-`nolib`, and target `## Interface:` matching before falling back to filename heuristics.
+  - Tracks GitHub `x-ratelimit-remaining` / `x-ratelimit-reset` headers and sends `Accept: application/octet-stream` + PAT auth on GitHub API asset URLs for private-repo downloads.
+- **Battle.net `product.db` & `.build.info` auto-discovery + Patch-Version Mismatch Guard:**
+  - Zero-dependency protobuf decoder for Battle.net's `product.db` (Windows, macOS, and Linux Wine/Lutris prefixes) plus `.build.info` parsing to auto-discover WoW installs and detect each flavor's exact installed WoW patch/build version.
+  - Flags updates targeting a newer WoW patch than the installed client (`Patch X.Y.Z` badge), skips them during auto-update and CLI `update` (override with `--force`), and opens a confirmation modal (*Skip Mismatched*, *Update Anyway*, or *Ignore for WoW \<ver\>*).
+- **In-game Companion Addon (`WoWForge_Companion`):**
+  - Opt-in toggle in **Settings** (or `wowforge-cli companion on|off`) that writes a lightweight generated addon into `Interface/AddOns/` whenever updates are checked/installed so WoW prints pending addon updates in chat on login (or via `/wowforge` / `/wf`). Automatically hidden from the user addon list.
+- **Smarter flavor-aware `.toc` parsing & Raider.IO desktop client detection:**
+  - Prioritizes flavor-matching `.toc` files (`_Mainline.toc`, `_Vanilla.toc`, `_Forever.toc`, `## Interface-<Flavor>:`, `## AllowLoadGameType:`) and groups sub-modules via `## X-Part-Of:` and `## X-Tukui-ProjectFolders:`.
+  - Auto-detects externally managed Raider.IO desktop client installations (`RaiderIO` + `RaiderIO_DB_*`) and groups/ignores them so the two updaters never conflict.
+- **Dependency auto-install & missing-dependency warnings:**
+  - Automatically installs missing required CurseForge dependencies (`relationType = 3`) during addon installs, displays required dependency counts in Browse, and flags missing `.toc` `RequiredDeps` in **My Addons**.
+- **Per-addon quick actions, multi-select bulk bar & Author Funding links:**
+  - Added **Reinstall**, **Open Folder** (per-folder buttons for multi-folder addons), in-place **Switch Provider** (CurseForge / GitHub / WoWI / TukUI), and a multi-select bulk actions bar (**Ignore/Resume**, **Auto On/Manual Only**, **Stable/Beta/Alpha**, **Remove Selected**).
+  - Extracts author donation/sponsorship links from `.toc` directives and `.github/FUNDING.yml` and surfaces **Support Author** buttons inside addon Options.
+- **Browse & Install Category + Sort dropdowns:**
+  - Auto-loads CurseForge WoW addon categories and Popular addons on opening Browse, with clean **Category** and **Sort** (`Popular`, `Most Downloads`, `Recently Updated`) dropdown menus (also via `wowforge-cli categories` and `search --category <id>`).
+- **Resilient downloads & per-provider circuit breaker:**
+  - 3-attempt exponential-backoff download retries, automatic expired-URL refresh retry on update, and a per-provider circuit breaker with live UI warning banner when an upstream is temporarily paused or rate-limited.
+
+---
+
 ## v0.3.0 — 2026-12-08
 
 ### Added

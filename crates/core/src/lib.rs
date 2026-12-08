@@ -1,10 +1,13 @@
 pub mod cf_import;
+pub mod companion;
 pub mod config;
 pub mod fingerprint;
 pub mod installer;
 pub mod model;
+pub mod product_db;
 pub mod profile_sync;
 pub mod providers;
+pub mod resilience;
 pub mod self_update;
 pub mod toc;
 pub mod uri_handler;
@@ -13,10 +16,12 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use config::Config;
 use model::{
-    AddonUpdate, AddonVersionEntry, DetectedFlavor, Flavor, InstalledAddon, LocalZipCandidate,
-    PersistedState, ProviderKind, SearchResult,
+    AddonCategory, AddonUpdate, AddonVersionEntry, BrowseSort, DetectedFlavor, Flavor, FundingLink,
+    InstalledAddon, LocalZipCandidate, PersistedState, ProviderKind, SearchResult,
 };
-use providers::curseforge::{build_cf_update, pick_best_cf_file, CurseForgeClient};
+use providers::curseforge::{
+    build_cf_update, pick_best_cf_file, required_cf_dep_ids, CurseForgeClient,
+};
 use providers::github::GitHubClient;
 use providers::tukui::TukuiClient;
 use providers::wowi::WowiClient;
@@ -67,6 +72,65 @@ impl WoWForgeEngine {
         self.config.detect_flavors()
     }
 
+    pub fn installed_game_version_for(&self, flavor: Flavor) -> Option<String> {
+        self.detected_flavors()
+            .into_iter()
+            .find(|d| d.flavor == flavor)
+            .and_then(|d| d.game_version)
+    }
+
+    pub fn should_warn_mismatch(&self, flavor: Flavor) -> bool {
+        if !self.config.warn_game_version_mismatch {
+            return false;
+        }
+        let Some(inst_ver) = self.installed_game_version_for(flavor) else {
+            return false;
+        };
+        self.config
+            .ignored_mismatch_versions
+            .get(&flavor)
+            .map(|ignored| ignored != &inst_ver)
+            .unwrap_or(true)
+    }
+
+    /// Sync (or remove, if disabled) the in-game `WoWForge_Companion` addon for one flavor.
+    pub fn sync_companion_for_flavor(&self, flavor: Flavor) {
+        let Some(det) = self
+            .detected_flavors()
+            .into_iter()
+            .find(|d| d.flavor == flavor)
+        else {
+            return;
+        };
+        if self.config.enable_companion_addon {
+            let addons = self
+                .state
+                .flavors
+                .get(&flavor)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            if let Err(e) = companion::sync_companion_addon(
+                &det.addons_dir,
+                flavor,
+                det.game_version.as_deref(),
+                addons,
+            ) {
+                tracing::warn!("Companion addon sync failed for {}: {e}", flavor.label());
+            }
+        } else {
+            let _ = companion::remove_companion_addon(&det.addons_dir);
+        }
+    }
+
+    /// Sync or remove the in-game `WoWForge_Companion` addon across all detected WoW flavors.
+    pub fn sync_companion_for_all_flavors(&self) -> usize {
+        let detected = self.detected_flavors();
+        for d in &detected {
+            self.sync_companion_for_flavor(d.flavor);
+        }
+        detected.len()
+    }
+
     /// Re-import CurseForge's `AddonGameInstance.json` (read-only) and merge into tracked state
     /// without wiping custom GitHub bindings or ignore flags.
     pub fn import_curseforge_instances(&mut self) -> Result<usize> {
@@ -108,19 +172,34 @@ impl WoWForgeEngine {
         Ok(added_or_merged)
     }
 
-    /// Scan local `Interface/AddOns` folders for a flavor, enrich tracked addons with `.toc`
-    /// metadata (versions, notes, X-Curse/X-Wago/X-WoWI IDs), prune deleted addons, and group
-    /// untracked folders cleanly.
+    /// Scan local `Interface/AddOns` folders for a flavor, enrich tracked addons with flavor-aware
+    /// `.toc` metadata (versions, notes, dependencies, funding links, X-Curse/X-Wago/X-WoWI IDs),
+    /// auto-detect externally managed addons (Raider.IO client), hide our companion addon, prune
+    /// deleted addons, and group sub-modules via `X-Part-Of`, `X-Tukui-ProjectFolders`,
+    /// `X-Curse-Project-ID`, `RequiredDeps`, and folder prefix.
     pub fn scan_flavor(&mut self, flavor: Flavor) -> Result<Vec<InstalledAddon>> {
         let Some(addons_dir) = self.config.addons_dir_for(flavor) else {
             return Ok(self.state.flavors.get(&flavor).cloned().unwrap_or_default());
         };
-        let disk_folders = toc::scan_addons_dir(&addons_dir);
+        let mut disk_folders = toc::scan_addons_dir_for_flavor(&addons_dir, flavor);
+
+        // Hide WoWForge's own generated in-game companion addon from user addon lists
+        disk_folders.retain(|folder, meta| {
+            !folder.eq_ignore_ascii_case(companion::COMPANION_FOLDER)
+                && meta.addon_provider.as_deref() != Some(companion::COMPANION_PROVIDER_TAG)
+        });
+
         let existing = self.state.flavors.entry(flavor).or_default();
 
         // Update tracked addons with live disk `.toc` info and remove any whose folders were deleted.
         let mut claimed_folders: HashSet<String> = HashSet::new();
         existing.retain_mut(|addon| {
+            if addon
+                .primary_folder
+                .eq_ignore_ascii_case(companion::COMPANION_FOLDER)
+            {
+                return false;
+            }
             let present: Vec<String> = addon
                 .folders
                 .iter()
@@ -135,6 +214,7 @@ impl WoWForgeEngine {
             } else {
                 addon.folders = vec![addon.primary_folder.clone()];
             }
+            let mut merged_deps: Vec<String> = Vec::new();
             for f in &addon.folders {
                 claimed_folders.insert(f.to_ascii_lowercase());
                 if let Some(meta) = disk_folders.get(f) {
@@ -153,8 +233,30 @@ impl WoWForgeEngine {
                     if addon.author.is_empty() && !meta.author.is_empty() {
                         addon.author = meta.author.clone();
                     }
+                    if addon.website_url.is_none() {
+                        addon.website_url = meta.website.clone();
+                    }
+                    if addon.category.is_none() {
+                        addon.category = meta.category.clone();
+                    }
+                    for fl in &meta.funding_links {
+                        if !addon
+                            .funding_links
+                            .iter()
+                            .any(|e| e.url.eq_ignore_ascii_case(&fl.url))
+                        {
+                            addon.funding_links.push(fl.clone());
+                        }
+                    }
+                    for d in &meta.dependencies {
+                        if !merged_deps.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                            merged_deps.push(d.clone());
+                        }
+                    }
                 }
             }
+            addon.required_deps = merged_deps;
+
             // Refresh version from primary folder's .toc if missing
             if let Some(primary_meta) = disk_folders
                 .get(&addon.primary_folder)
@@ -173,19 +275,98 @@ impl WoWForgeEngine {
             true
         });
 
-        // Group unclaimed folders by shared X-Curse-Project-ID or parent prefix/dependency.
+        // Auto-detect Raider.IO desktop-client-managed installation and group all RaiderIO_DB_* folders
+        if let Some(rio_meta) = disk_folders.values().find(|m| is_raiderio_client_addon(m)) {
+            if !claimed_folders.contains(&rio_meta.folder_name.to_ascii_lowercase()) {
+                let mut rio_folders = vec![rio_meta.folder_name.clone()];
+                claimed_folders.insert(rio_meta.folder_name.to_ascii_lowercase());
+                for m in disk_folders.values() {
+                    let lc = m.folder_name.to_ascii_lowercase();
+                    if claimed_folders.contains(&lc) {
+                        continue;
+                    }
+                    let is_rio_sub = lc.starts_with("raiderio_")
+                        || m.dependencies
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case("RaiderIO"))
+                        || m.part_of
+                            .as_deref()
+                            .map(|p| p.eq_ignore_ascii_case("RaiderIO"))
+                            .unwrap_or(false);
+                    if is_rio_sub {
+                        rio_folders.push(m.folder_name.clone());
+                        claimed_folders.insert(lc);
+                    }
+                }
+                rio_folders.sort();
+                existing.push(InstalledAddon {
+                    id: "external:raiderio".into(),
+                    name: rio_meta.title.clone(),
+                    author: if rio_meta.author.is_empty() {
+                        "Raider.IO".into()
+                    } else {
+                        rio_meta.author.clone()
+                    },
+                    notes: if rio_meta.notes.is_empty() {
+                        "Managed by the Raider.IO desktop client (auto-ignored by WoWForge).".into()
+                    } else {
+                        rio_meta.notes.clone()
+                    },
+                    version: rio_meta.version.clone(),
+                    primary_folder: rio_meta.folder_name.clone(),
+                    folders: rio_folders,
+                    provider: ProviderKind::RaiderIO,
+                    curseforge_id: None,
+                    curseforge_file_id: None,
+                    curseforge_slug: None,
+                    github_repo: None,
+                    wowi_id: None,
+                    wago_id: None,
+                    tukui_slug: None,
+                    website_url: rio_meta
+                        .website
+                        .clone()
+                        .or_else(|| Some("https://raider.io".into())),
+                    source_url: None,
+                    channel: Default::default(),
+                    ignored: true,
+                    auto_update_disabled: true,
+                    allow_cf_distribution: None,
+                    installed_at: None,
+                    file_name_on_disk: None,
+                    required_deps: Vec::new(),
+                    category: rio_meta.category.clone(),
+                    funding_links: rio_meta.funding_links.clone(),
+                    externally_managed: true,
+                    latest_update: None,
+                });
+            }
+        }
+
+        // Group unclaimed folders by shared X-Curse-Project-ID, X-Part-Of, X-Tukui-ProjectFolders,
+        // parent prefix, or RequiredDeps.
         let mut unclaimed: Vec<&toc::TocMeta> = disk_folders
             .values()
             .filter(|m| !claimed_folders.contains(&m.folder_name.to_ascii_lowercase()))
             .collect();
         unclaimed.sort_by(|a, b| a.folder_name.cmp(&b.folder_name));
 
-        // Attach obvious sub-modules (`Foo_Options`, `Foo_Core`, or RequiredDeps -> `Foo`) to existing tracked addons
+        // Attach obvious sub-modules (`X-Part-Of`, `X-Tukui-ProjectFolders`, `Foo_Options`, `RequiredDeps -> Foo`)
+        // to existing tracked addons
         let mut still_unclaimed: Vec<&toc::TocMeta> = Vec::new();
         for meta in unclaimed {
             let mut attached = false;
             for addon in existing.iter_mut() {
-                let same_cf = meta.curseforge_id.is_some() && meta.curseforge_id == addon.curseforge_id;
+                let same_cf =
+                    meta.curseforge_id.is_some() && meta.curseforge_id == addon.curseforge_id;
+                let part_of_match = meta.part_of.as_deref().map(|po| {
+                    addon.primary_folder.eq_ignore_ascii_case(po)
+                        || addon.name.eq_ignore_ascii_case(po)
+                        || addon.folders.iter().any(|f| f.eq_ignore_ascii_case(po))
+                }).unwrap_or(false);
+                let tukui_folder_match = meta.tukui_project_folders.iter().any(|tf| {
+                    addon.folders.iter().any(|f| f.eq_ignore_ascii_case(tf))
+                });
                 let dep_match = meta
                     .dependencies
                     .iter()
@@ -193,7 +374,7 @@ impl WoWForgeEngine {
                 let prefix_match = meta
                     .folder_name
                     .starts_with(&format!("{}_", addon.primary_folder));
-                if same_cf || dep_match || prefix_match {
+                if same_cf || part_of_match || tukui_folder_match || dep_match || prefix_match {
                     if !addon.folders.contains(&meta.folder_name) {
                         addon.folders.push(meta.folder_name.clone());
                     }
@@ -221,6 +402,23 @@ impl WoWForgeEngine {
         for (cf_id, metas) in grouped_by_cf {
             let primary = metas[0];
             let folders: Vec<String> = metas.iter().map(|m| m.folder_name.clone()).collect();
+            let mut deps = Vec::new();
+            let mut funding = Vec::new();
+            for m in &metas {
+                for d in &m.dependencies {
+                    if !deps.iter().any(|x: &String| x.eq_ignore_ascii_case(d)) {
+                        deps.push(d.clone());
+                    }
+                }
+                for fl in &m.funding_links {
+                    if !funding
+                        .iter()
+                        .any(|e: &FundingLink| e.url.eq_ignore_ascii_case(&fl.url))
+                    {
+                        funding.push(fl.clone());
+                    }
+                }
+            }
             existing.push(InstalledAddon {
                 id: format!("cf:{cf_id}"),
                 name: primary.title.clone(),
@@ -237,7 +435,7 @@ impl WoWForgeEngine {
                 wowi_id: primary.wowi_id,
                 wago_id: primary.wago_id.clone(),
                 tukui_slug: None,
-                website_url: None,
+                website_url: primary.website.clone(),
                 source_url: None,
                 channel: Default::default(),
                 ignored: false,
@@ -245,21 +443,52 @@ impl WoWForgeEngine {
                 allow_cf_distribution: None,
                 installed_at: None,
                 file_name_on_disk: None,
+                required_deps: deps,
+                category: primary.category.clone(),
+                funding_links: funding,
+                externally_managed: false,
                 latest_update: None,
             });
         }
 
-        // Group standalone folders with `Foo_Sub` under `Foo` if `Foo` is also standalone
-        let standalone_names: HashSet<String> =
-            standalone.iter().map(|m| m.folder_name.clone()).collect();
+        // Group standalone folders via `X-Part-Of`, `X-Tukui-ProjectFolders`, or `Foo_Sub` under `Foo`
+        let standalone_by_lc: HashMap<String, String> = standalone
+            .iter()
+            .map(|m| (m.folder_name.to_ascii_lowercase(), m.folder_name.clone()))
+            .collect();
         let mut sub_map: HashMap<String, Vec<String>> = HashMap::new();
         let mut roots: Vec<&toc::TocMeta> = Vec::new();
 
         for meta in &standalone {
+            if let Some(ref po) = meta.part_of {
+                if let Some(parent) = standalone_by_lc.get(&po.to_ascii_lowercase()) {
+                    if !parent.eq_ignore_ascii_case(&meta.folder_name) {
+                        sub_map
+                            .entry(parent.clone())
+                            .or_default()
+                            .push(meta.folder_name.clone());
+                        continue;
+                    }
+                }
+            }
+            if let Some(parent) = meta.tukui_project_folders.iter().find_map(|tf| {
+                let found = standalone_by_lc.get(&tf.to_ascii_lowercase())?;
+                if !found.eq_ignore_ascii_case(&meta.folder_name) && tf.len() < meta.folder_name.len() {
+                    Some(found.clone())
+                } else {
+                    None
+                }
+            }) {
+                sub_map
+                    .entry(parent)
+                    .or_default()
+                    .push(meta.folder_name.clone());
+                continue;
+            }
             if let Some((prefix, _)) = meta.folder_name.split_once('_') {
-                if standalone_names.contains(prefix) {
+                if let Some(parent) = standalone_by_lc.get(&prefix.to_ascii_lowercase()) {
                     sub_map
-                        .entry(prefix.to_string())
+                        .entry(parent.clone())
                         .or_default()
                         .push(meta.folder_name.clone());
                     continue;
@@ -273,12 +502,23 @@ impl WoWForgeEngine {
             if let Some(subs) = sub_map.remove(&meta.folder_name) {
                 folders.extend(subs);
             }
-            let provider = if meta.wowi_id.is_some() {
+            let tukui_slug = if meta.folder_name.eq_ignore_ascii_case("ElvUI") {
+                Some("elvui".to_string())
+            } else if meta.folder_name.eq_ignore_ascii_case("Tukui") {
+                Some("tukui".to_string())
+            } else {
+                None
+            };
+            let provider = if tukui_slug.is_some() {
+                ProviderKind::TukUI
+            } else if meta.wowi_id.is_some() {
                 ProviderKind::WoWInterface
             } else {
                 ProviderKind::Local
             };
-            let id = if let Some(wid) = meta.wowi_id {
+            let id = if let Some(ref slug) = tukui_slug {
+                format!("tukui:{slug}")
+            } else if let Some(wid) = meta.wowi_id {
                 format!("wowi:{wid}")
             } else {
                 format!("local:{}", meta.folder_name)
@@ -298,8 +538,8 @@ impl WoWForgeEngine {
                 github_repo: None,
                 wowi_id: meta.wowi_id,
                 wago_id: meta.wago_id.clone(),
-                tukui_slug: None,
-                website_url: None,
+                tukui_slug,
+                website_url: meta.website.clone(),
                 source_url: None,
                 channel: Default::default(),
                 ignored: false,
@@ -307,6 +547,10 @@ impl WoWForgeEngine {
                 allow_cf_distribution: None,
                 installed_at: None,
                 file_name_on_disk: None,
+                required_deps: meta.dependencies.clone(),
+                category: meta.category.clone(),
+                funding_links: meta.funding_links.clone(),
+                externally_managed: false,
                 latest_update: None,
             });
         }
@@ -351,78 +595,15 @@ impl WoWForgeEngine {
         let mut updates_found = 0usize;
 
         for addon in addons.iter_mut() {
-            if addon.ignored {
+            if addon.ignored || addon.externally_managed {
                 continue;
             }
 
             let mut resolved: Option<AddonUpdate> = None;
 
-            // A) CurseForge lookup
-            if let Some(cf_id) = addon.curseforge_id {
-                if let Some(cf_mod) = cf_mods.get(&cf_id) {
-                    addon.allow_cf_distribution = cf_mod.allow_mod_distribution;
-                    addon.curseforge_slug = Some(cf_mod.slug.clone());
-                    if let Some(links) = &cf_mod.links {
-                        if addon.website_url.is_none() {
-                            addon.website_url = links.website_url.clone();
-                        }
-                        if addon.github_repo.is_none() {
-                            addon.github_repo = links
-                                .source_url
-                                .as_deref()
-                                .and_then(providers::extract_github_repo)
-                                .or_else(|| {
-                                    links
-                                        .issues_url
-                                        .as_deref()
-                                        .and_then(providers::extract_github_repo)
-                                });
-                        }
-                    }
-
-                    // Try `latestFiles` first; if flavor isn't in `latestFiles`, query `/v1/mods/{id}/files`
-                    let mut best = pick_best_cf_file(
-                        cf_mod.latest_files.as_deref().unwrap_or(&[]),
-                        flavor,
-                        addon.channel,
-                    );
-                    if best.is_none() && cf.is_configured() {
-                        if let Ok(files) = cf.get_mod_files(cf_id, flavor).await {
-                            best = pick_best_cf_file(&files, flavor, addon.channel);
-                        }
-                    }
-
-                    if let Some(file) = best {
-                        resolved = Some(build_cf_update(
-                            cf_mod,
-                            &file,
-                            addon.curseforge_file_id,
-                            &addon.version,
-                        ));
-                    }
-                }
-            }
-
-            // B) Only call GitHub / WoWInterface fallback when:
-            //    1. CurseForge wasn't matched at all (no key or non-CF addon), OR
-            //    2. CurseForge matched the addon and reported a newer update whose author
-            //       opted out of 3rd-party API downloads (`download_url == None`).
-            //    If CurseForge matched the addon (`cf_found`) and it simply has no file for
-            //    this WoW flavor, do NOT fall back to unrelated GitHub monorepo releases.
-            let cf_found = addon
-                .curseforge_id
-                .map(|id| cf_mods.contains_key(&id))
-                .unwrap_or(false);
-            let needs_direct = match &resolved {
-                None => !cf_found,
-                Some(u) => u.is_newer && u.download_url.is_none(),
-            };
-
-            if needs_direct {
-                let via_fallback = addon.provider == ProviderKind::CurseForge;
-                let allow_try = !via_fallback || use_fallback;
-
-                if allow_try {
+            // Respect user's explicit provider choice when switched away from CurseForge
+            match addon.provider {
+                ProviderKind::GitHub => {
                     if let Some(repo) = addon.github_repo.clone() {
                         if let Ok(Some(gh_upd)) = gh
                             .fetch_latest_update(
@@ -430,30 +611,139 @@ impl WoWForgeEngine {
                                 flavor,
                                 addon.channel,
                                 &addon.version,
-                                via_fallback,
+                                false,
                             )
                             .await
                         {
-                            // Preserve CurseForge manual URL if needed, but prefer GitHub direct download
                             resolved = Some(gh_upd);
                         }
                     }
                 }
-
-                if allow_try && resolved.as_ref().and_then(|u| u.download_url.as_ref()).is_none() {
+                ProviderKind::WoWInterface => {
                     if let Some(wid) = addon.wowi_id {
                         if let Ok(Some(w_upd)) = wowi
-                            .fetch_update(wid, addon.channel, &addon.version, via_fallback)
+                            .fetch_update(wid, addon.channel, &addon.version, false)
                             .await
                         {
                             resolved = Some(w_upd);
                         }
                     }
                 }
+                ProviderKind::TukUI => {
+                    if let Some(slug) = addon.tukui_slug.clone() {
+                        if let Ok(Some(t_upd)) = tukui.fetch_update(&slug, &addon.version).await {
+                            resolved = Some(t_upd);
+                        }
+                    }
+                }
+                _ => {
+                    // A) CurseForge primary lookup
+                    if let Some(cf_id) = addon.curseforge_id {
+                        if let Some(cf_mod) = cf_mods.get(&cf_id) {
+                            addon.allow_cf_distribution = cf_mod.allow_mod_distribution;
+                            addon.curseforge_slug = Some(cf_mod.slug.clone());
+                            if addon.category.is_none() {
+                                addon.category = cf_mod
+                                    .categories
+                                    .as_ref()
+                                    .and_then(|c| c.first())
+                                    .map(|c| c.name.clone());
+                            }
+                            if let Some(links) = &cf_mod.links {
+                                if addon.website_url.is_none() {
+                                    addon.website_url = links.website_url.clone();
+                                }
+                                if addon.github_repo.is_none() {
+                                    addon.github_repo = links
+                                        .source_url
+                                        .as_deref()
+                                        .and_then(providers::extract_github_repo)
+                                        .or_else(|| {
+                                            links
+                                                .issues_url
+                                                .as_deref()
+                                                .and_then(providers::extract_github_repo)
+                                        });
+                                }
+                            }
 
-                if let Some(slug) = addon.tukui_slug.clone() {
-                    if let Ok(Some(t_upd)) = tukui.fetch_update(&slug, &addon.version).await {
-                        resolved = Some(t_upd);
+                            let mut best = pick_best_cf_file(
+                                cf_mod.latest_files.as_deref().unwrap_or(&[]),
+                                flavor,
+                                addon.channel,
+                            );
+                            if best.is_none() && cf.is_configured() {
+                                if let Ok(files) = cf.get_mod_files(cf_id, flavor).await {
+                                    best = pick_best_cf_file(&files, flavor, addon.channel);
+                                }
+                            }
+
+                            if let Some(file) = best {
+                                resolved = Some(build_cf_update(
+                                    cf_mod,
+                                    &file,
+                                    flavor,
+                                    addon.curseforge_file_id,
+                                    &addon.version,
+                                ));
+                            }
+                        }
+                    }
+
+                    // B) GitHub / WoWInterface / TukUI fallback for opt-out or non-CF addons
+                    let cf_found = addon
+                        .curseforge_id
+                        .map(|id| cf_mods.contains_key(&id))
+                        .unwrap_or(false);
+                    let needs_direct = match &resolved {
+                        None => !cf_found,
+                        Some(u) => u.is_newer && u.download_url.is_none(),
+                    };
+
+                    if needs_direct {
+                        let via_fallback = addon.provider == ProviderKind::CurseForge;
+                        let allow_try = !via_fallback || use_fallback;
+
+                        if allow_try {
+                            if let Some(repo) = addon.github_repo.clone() {
+                                if let Ok(Some(gh_upd)) = gh
+                                    .fetch_latest_update(
+                                        &repo,
+                                        flavor,
+                                        addon.channel,
+                                        &addon.version,
+                                        via_fallback,
+                                    )
+                                    .await
+                                {
+                                    resolved = Some(gh_upd);
+                                }
+                            }
+                        }
+
+                        if allow_try
+                            && resolved
+                                .as_ref()
+                                .and_then(|u| u.download_url.as_ref())
+                                .is_none()
+                        {
+                            if let Some(wid) = addon.wowi_id {
+                                if let Ok(Some(w_upd)) = wowi
+                                    .fetch_update(wid, addon.channel, &addon.version, via_fallback)
+                                    .await
+                                {
+                                    resolved = Some(w_upd);
+                                }
+                            }
+                        }
+
+                        if let Some(slug) = addon.tukui_slug.clone() {
+                            if let Ok(Some(t_upd)) =
+                                tukui.fetch_update(&slug, &addon.version).await
+                            {
+                                resolved = Some(t_upd);
+                            }
+                        }
                     }
                 }
             }
@@ -468,6 +758,7 @@ impl WoWForgeEngine {
 
         self.state.last_check = Some(Utc::now());
         let _ = Config::save_state(&self.state);
+        self.sync_companion_for_flavor(flavor);
         Ok(updates_found)
     }
 
@@ -520,16 +811,22 @@ impl WoWForgeEngine {
         Ok((ok_count, err_count))
     }
 
-    /// Install all eligible direct updates in `flavor`, skipping ignored addons and
-    /// any addon with `auto_update_disabled = true`. Returns updated addon names.
+    /// Install all eligible direct updates in `flavor`, skipping ignored addons, addons with
+    /// `auto_update_disabled = true`, and (when mismatch guard is active) updates targeting a
+    /// newer WoW patch than installed. Returns updated addon names.
     pub async fn auto_update_eligible(&mut self, flavor: Flavor) -> Result<Vec<String>> {
+        let guard_active = self.should_warn_mismatch(flavor);
+        let inst_ver = self.installed_game_version_for(flavor);
         let targets: Vec<(String, String)> = self
             .state
             .flavors
             .get(&flavor)
             .map(|list| {
                 list.iter()
-                    .filter(|a| a.is_auto_update_eligible())
+                    .filter(|a| {
+                        a.is_auto_update_eligible()
+                            && !(guard_active && a.has_game_version_mismatch(inst_ver.as_deref()))
+                    })
                     .map(|a| (a.id.clone(), a.name.clone()))
                     .collect()
             })
@@ -545,14 +842,103 @@ impl WoWForgeEngine {
         Ok(updated)
     }
 
+    /// Re-fetch fresh update metadata for a single addon (used for expired-URL retry and reinstall).
+    async fn resolve_fresh_update_for_addon(
+        &self,
+        flavor: Flavor,
+        addon: &InstalledAddon,
+    ) -> Result<Option<AddonUpdate>> {
+        let cf = CurseForgeClient::new(&self.http, &self.config.curseforge_api_key);
+        let gh = GitHubClient::new(&self.http, &self.config.github_token);
+        let wowi = WowiClient::new(&self.http);
+        let tukui = TukuiClient::new(&self.http);
+
+        match addon.provider {
+            ProviderKind::GitHub => {
+                if let Some(ref repo) = addon.github_repo {
+                    return gh
+                        .fetch_latest_update(repo, flavor, addon.channel, &addon.version, false)
+                        .await;
+                }
+            }
+            ProviderKind::WoWInterface => {
+                if let Some(wid) = addon.wowi_id {
+                    return wowi
+                        .fetch_update(wid, addon.channel, &addon.version, false)
+                        .await;
+                }
+            }
+            ProviderKind::TukUI => {
+                if let Some(ref slug) = addon.tukui_slug {
+                    return tukui.fetch_update(slug, &addon.version).await;
+                }
+            }
+            _ => {
+                if let Some(cf_id) = addon.curseforge_id {
+                    if cf.is_configured() {
+                        if let Ok(mods) = cf.get_mods(&[cf_id]).await {
+                            if let Some(cf_mod) = mods.get(&cf_id) {
+                                let files = cf.get_mod_files(cf_id, flavor).await.unwrap_or_default();
+                                let best = pick_best_cf_file(&files, flavor, addon.channel)
+                                    .or_else(|| {
+                                        pick_best_cf_file(
+                                            cf_mod.latest_files.as_deref().unwrap_or(&[]),
+                                            flavor,
+                                            addon.channel,
+                                        )
+                                    });
+                                if let Some(file) = best {
+                                    let upd = build_cf_update(
+                                        cf_mod,
+                                        &file,
+                                        flavor,
+                                        addon.curseforge_file_id,
+                                        &addon.version,
+                                    );
+                                    if upd.download_url.is_some() {
+                                        return Ok(Some(upd));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if self.config.enable_fallback_sources {
+                    if let Some(ref repo) = addon.github_repo {
+                        if let Ok(Some(u)) = gh
+                            .fetch_latest_update(repo, flavor, addon.channel, &addon.version, true)
+                            .await
+                        {
+                            if u.download_url.is_some() {
+                                return Ok(Some(u));
+                            }
+                        }
+                    }
+                    if let Some(wid) = addon.wowi_id {
+                        if let Ok(Some(u)) = wowi
+                            .fetch_update(wid, addon.channel, &addon.version, true)
+                            .await
+                        {
+                            if u.download_url.is_some() {
+                                return Ok(Some(u));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Download and atomically install an update for `addon_id` in `flavor`.
+    /// Automatically retries failed downloads and refreshes expired download URLs once.
     pub async fn update_addon(&mut self, flavor: Flavor, addon_id: &str) -> Result<String> {
         let addons_dir = self
             .config
             .addons_dir_for(flavor)
             .with_context(|| format!("No WoW {} directory configured", flavor.label()))?;
 
-        let (download_url, file_name, old_folders, latest_version, latest_file_id, name) = {
+        let (addon_snapshot, mut download_url, mut file_name, old_folders, mut latest_version, mut latest_file_id, name) = {
             let list = self.state.flavors.get(&flavor).context("Flavor not found")?;
             let addon = list
                 .iter()
@@ -566,6 +952,7 @@ impl WoWForgeEngine {
                 "This addon opted out of 3rd-party API downloads. Use Open Download Page + Downloads tab.",
             )?;
             (
+                addon.clone(),
                 url,
                 upd.file_name.clone(),
                 addon.folders.clone(),
@@ -575,7 +962,44 @@ impl WoWForgeEngine {
             )
         };
 
-        let tmp_zip = installer::download_to_temp(&self.http, &download_url, &file_name).await?;
+        let gh_token = Some(self.config.github_token.as_str());
+        let tmp_zip = match installer::download_to_temp_with_auth(
+            &self.http,
+            &download_url,
+            &file_name,
+            gh_token,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(first_err) => {
+                // If download failed (e.g. expired signed CDN link), refresh metadata once and retry
+                if let Ok(Some(fresh)) = self
+                    .resolve_fresh_update_for_addon(flavor, &addon_snapshot)
+                    .await
+                {
+                    if let Some(fresh_url) = fresh.download_url {
+                        download_url = fresh_url;
+                        file_name = fresh.file_name;
+                        latest_version = fresh.latest_version;
+                        latest_file_id = fresh.latest_file_id;
+                        installer::download_to_temp_with_auth(
+                            &self.http,
+                            &download_url,
+                            &file_name,
+                            gh_token,
+                        )
+                        .await
+                        .with_context(|| format!("Retry after URL refresh failed (initial: {first_err})"))?
+                    } else {
+                        return Err(first_err);
+                    }
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
+
         let install_res = installer::install_zip_to_addons_dir(&tmp_zip, &addons_dir, &old_folders);
         let _ = std::fs::remove_file(&tmp_zip);
         let new_folders = install_res?;
@@ -595,11 +1019,310 @@ impl WoWForgeEngine {
             }
         }
         let _ = Config::save_state(&self.state);
+        self.sync_companion_for_flavor(flavor);
         Ok(format!("Updated {name} to {latest_version}"))
     }
 
-    /// Install a brand-new addon from a `SearchResult` into `flavor`.
+    /// Cleanly re-download and re-extract an installed addon's current release without touching `WTF/`.
+    pub async fn reinstall_addon(&mut self, flavor: Flavor, addon_id: &str) -> Result<String> {
+        let addons_dir = self
+            .config
+            .addons_dir_for(flavor)
+            .with_context(|| format!("No WoW {} directory configured", flavor.label()))?;
+
+        let addon_snapshot = self
+            .state
+            .flavors
+            .get(&flavor)
+            .and_then(|list| list.iter().find(|a| a.id == addon_id))
+            .cloned()
+            .context("Addon not found")?;
+
+        if addon_snapshot.externally_managed {
+            bail!("{} is managed externally and cannot be reinstalled by WoWForge", addon_snapshot.name);
+        }
+
+        let fresh = self
+            .resolve_fresh_update_for_addon(flavor, &addon_snapshot)
+            .await?
+            .or_else(|| addon_snapshot.latest_update.clone())
+            .with_context(|| {
+                format!(
+                    "Could not find a downloadable release for {} from {}",
+                    addon_snapshot.name,
+                    addon_snapshot.provider.label()
+                )
+            })?;
+
+        let url = fresh.download_url.clone().context(
+            "This addon has no direct download URL (CurseForge opt-out). Link a GitHub repo or install from Downloads.",
+        )?;
+
+        let tmp_zip = installer::download_to_temp_with_auth(
+            &self.http,
+            &url,
+            &fresh.file_name,
+            Some(&self.config.github_token),
+        )
+        .await?;
+        let install_res =
+            installer::install_zip_to_addons_dir(&tmp_zip, &addons_dir, &addon_snapshot.folders);
+        let _ = std::fs::remove_file(&tmp_zip);
+        let new_folders = install_res?;
+
+        if let Some(list) = self.state.flavors.get_mut(&flavor) {
+            if let Some(addon) = list.iter_mut().find(|a| a.id == addon_id) {
+                addon.folders = new_folders;
+                addon.version = fresh.latest_version.clone();
+                if let Some(fid) = fresh.latest_file_id {
+                    addon.curseforge_file_id = Some(fid);
+                }
+                addon.file_name_on_disk = Some(fresh.file_name);
+                addon.installed_at = Some(Utc::now());
+                if let Some(ref mut u) = addon.latest_update {
+                    u.is_newer = false;
+                }
+            }
+        }
+        let _ = Config::save_state(&self.state);
+        self.sync_companion_for_flavor(flavor);
+        Ok(format!(
+            "Reinstalled {} ({})",
+            addon_snapshot.name, fresh.latest_version
+        ))
+    }
+
+    /// Switch an addon's primary update provider in-place (e.g. CurseForge <-> GitHub <-> WoWInterface)
+    /// without uninstalling or losing its settings.
+    pub fn switch_addon_provider(
+        &mut self,
+        flavor: Flavor,
+        addon_id: &str,
+        next: ProviderKind,
+    ) -> Result<String> {
+        let list = self.state.flavors.get_mut(&flavor).context("Flavor not found")?;
+        let addon = list
+            .iter_mut()
+            .find(|a| a.id == addon_id)
+            .context("Addon not found")?;
+
+        let valid = match next {
+            ProviderKind::CurseForge => addon.curseforge_id.is_some(),
+            ProviderKind::GitHub => addon.github_repo.is_some(),
+            ProviderKind::WoWInterface => addon.wowi_id.is_some(),
+            ProviderKind::TukUI => addon.tukui_slug.is_some(),
+            _ => false,
+        };
+        if !valid {
+            bail!(
+                "{} does not have a linked {} identifier yet",
+                addon.name,
+                next.label()
+            );
+        }
+
+        addon.provider = next;
+        addon.latest_update = None;
+        let name = addon.name.clone();
+        let _ = Config::save_state(&self.state);
+        Ok(format!(
+            "Switched {name} to {} — click Check Updates to refresh",
+            next.label()
+        ))
+    }
+
+    /// Fetch and cache author funding links (`.github/FUNDING.yml` merged with `.toc` directives).
+    pub async fn fetch_addon_funding_links(
+        &mut self,
+        flavor: Flavor,
+        addon_id: &str,
+    ) -> Vec<FundingLink> {
+        let repo_opt = self
+            .state
+            .flavors
+            .get(&flavor)
+            .and_then(|list| list.iter().find(|a| a.id == addon_id))
+            .and_then(|a| a.github_repo.clone());
+
+        if let Some(repo) = repo_opt {
+            let gh = GitHubClient::new(&self.http, &self.config.github_token);
+            let fetched = gh.fetch_funding_links(&repo).await;
+            if !fetched.is_empty() {
+                if let Some(list) = self.state.flavors.get_mut(&flavor) {
+                    if let Some(addon) = list.iter_mut().find(|a| a.id == addon_id) {
+                        for fl in fetched {
+                            if !addon
+                                .funding_links
+                                .iter()
+                                .any(|e| e.url.eq_ignore_ascii_case(&fl.url))
+                            {
+                                addon.funding_links.push(fl);
+                            }
+                        }
+                        let links = addon.funding_links.clone();
+                        let _ = Config::save_state(&self.state);
+                        return links;
+                    }
+                }
+            }
+        }
+
+        self.state
+            .flavors
+            .get(&flavor)
+            .and_then(|list| list.iter().find(|a| a.id == addon_id))
+            .map(|a| a.funding_links.clone())
+            .unwrap_or_default()
+    }
+
+    /// Install a brand-new addon from a `SearchResult` into `flavor`, automatically installing any
+    /// missing required CurseForge dependencies as well.
     pub async fn install_search_result(
+        &mut self,
+        flavor: Flavor,
+        item: &SearchResult,
+    ) -> Result<String> {
+        let mut visited_cf_ids = HashSet::new();
+        if let Some(cid) = item.curseforge_id {
+            visited_cf_ids.insert(cid);
+        }
+        let installed_deps = self
+            .install_missing_cf_dependencies(flavor, &item.required_dependency_cf_ids, &mut visited_cf_ids)
+            .await;
+
+        let msg = self.install_single_search_result(flavor, item).await?;
+        if installed_deps.is_empty() {
+            Ok(msg)
+        } else {
+            Ok(format!(
+                "{msg} (+{} dep{}: {})",
+                installed_deps.len(),
+                if installed_deps.len() == 1 { "" } else { "s" },
+                installed_deps.join(", ")
+            ))
+        }
+    }
+
+    async fn install_missing_cf_dependencies(
+        &mut self,
+        flavor: Flavor,
+        dep_ids: &[u32],
+        visited: &mut HashSet<u32>,
+    ) -> Vec<String> {
+        if dep_ids.is_empty() {
+            return Vec::new();
+        }
+        let http = self.http.clone();
+        let cf_key = self.config.curseforge_api_key.clone();
+        let cf = CurseForgeClient::new(&http, &cf_key);
+        if !cf.is_configured() {
+            return Vec::new();
+        }
+
+        let missing_ids: Vec<u32> = dep_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                if !visited.insert(*id) {
+                    return false;
+                }
+                let already = self
+                    .state
+                    .flavors
+                    .get(&flavor)
+                    .map(|list| list.iter().any(|a| a.curseforge_id == Some(*id)))
+                    .unwrap_or(false);
+                !already
+            })
+            .collect();
+
+        if missing_ids.is_empty() {
+            return Vec::new();
+        }
+
+        let Ok(mods) = cf.get_mods(&missing_ids).await else {
+            return Vec::new();
+        };
+
+        let mut installed_names = Vec::new();
+        for dep_id in missing_ids {
+            let Some(m) = mods.get(&dep_id) else {
+                continue;
+            };
+            let files = cf.get_mod_files(dep_id, flavor).await.unwrap_or_default();
+            let best = pick_best_cf_file(&files, flavor, Default::default()).or_else(|| {
+                pick_best_cf_file(
+                    m.latest_files.as_deref().unwrap_or(&[]),
+                    flavor,
+                    Default::default(),
+                )
+            });
+            let allow_dist = m.allow_mod_distribution.unwrap_or(true);
+            let github_repo = m
+                .links
+                .as_ref()
+                .and_then(|l| {
+                    l.source_url
+                        .as_deref()
+                        .and_then(providers::extract_github_repo)
+                        .or_else(|| {
+                            l.issues_url
+                                .as_deref()
+                                .and_then(providers::extract_github_repo)
+                        })
+                })
+                .or_else(|| providers::known_github_fallback(dep_id).map(|s| s.to_string()));
+
+            let dep_item = SearchResult {
+                provider: ProviderKind::CurseForge,
+                external_id: format!("cf:{dep_id}"),
+                name: m.name.clone(),
+                author: m
+                    .authors
+                    .as_ref()
+                    .and_then(|a| a.first())
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default(),
+                summary: m.summary.clone().unwrap_or_default(),
+                download_count: m.download_count.unwrap_or(0),
+                latest_version: best
+                    .as_ref()
+                    .map(|f| f.display_name.clone().unwrap_or_else(|| f.file_name.clone()))
+                    .unwrap_or_else(|| "Latest".into()),
+                website_url: m.links.as_ref().and_then(|l| l.website_url.clone()),
+                curseforge_id: Some(dep_id),
+                curseforge_slug: Some(m.slug.clone()),
+                github_repo,
+                wowi_id: None,
+                tukui_slug: None,
+                allow_distribution: allow_dist,
+                direct_download_url: if allow_dist {
+                    best.as_ref().and_then(|f| f.download_url.clone())
+                } else {
+                    None
+                },
+                file_name: best.as_ref().map(|f| f.file_name.clone()),
+                file_id: best.as_ref().map(|f| f.id),
+                required_dependency_cf_ids: best
+                    .as_ref()
+                    .map(required_cf_dep_ids)
+                    .unwrap_or_default(),
+                funding_links: Vec::new(),
+                categories: m
+                    .categories
+                    .as_ref()
+                    .map(|cs| cs.iter().map(|c| c.name.clone()).collect())
+                    .unwrap_or_default(),
+            };
+
+            if self.install_single_search_result(flavor, &dep_item).await.is_ok() {
+                installed_names.push(m.name.clone());
+            }
+        }
+        installed_names
+    }
+
+    async fn install_single_search_result(
         &mut self,
         flavor: Flavor,
         item: &SearchResult,
@@ -652,7 +1375,13 @@ impl WoWForgeEngine {
             );
         };
 
-        let tmp_zip = installer::download_to_temp(&self.http, &url, &file_name).await?;
+        let tmp_zip = installer::download_to_temp_with_auth(
+            &self.http,
+            &url,
+            &file_name,
+            Some(&self.config.github_token),
+        )
+        .await?;
         let install_res = installer::install_zip_to_addons_dir(&tmp_zip, &addons_dir, &[]);
         let _ = std::fs::remove_file(&tmp_zip);
         let folders = install_res?;
@@ -686,6 +1415,10 @@ impl WoWForgeEngine {
             allow_cf_distribution: Some(item.allow_distribution),
             installed_at: Some(Utc::now()),
             file_name_on_disk: Some(file_name),
+            required_deps: Vec::new(),
+            category: item.categories.first().cloned(),
+            funding_links: item.funding_links.clone(),
+            externally_managed: false,
             latest_update: None,
         };
 
@@ -694,6 +1427,8 @@ impl WoWForgeEngine {
         list.push(new_addon);
         list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
         let _ = Config::save_state(&self.state);
+        // Enrich freshly extracted .toc metadata (required_deps, funding links, etc.)
+        let _ = self.scan_flavor(flavor);
 
         Ok(format!("Installed {} ({version})", item.name))
     }
@@ -777,12 +1512,31 @@ impl WoWForgeEngine {
         ))
     }
 
+    /// Fetch CurseForge WoW addon categories for the Browse discovery bar.
+    pub async fn browse_categories(&self) -> Result<Vec<AddonCategory>> {
+        let cf = CurseForgeClient::new(&self.http, &self.config.curseforge_api_key);
+        cf.get_categories().await
+    }
+
     /// Search across CurseForge (if key set), WoWInterface, and TukUI, or inspect a direct `owner/repo` GitHub slug.
     pub async fn search(
         &self,
         query: &str,
         flavor: Flavor,
         source: Option<ProviderKind>,
+    ) -> Result<Vec<SearchResult>> {
+        self.search_browse(query, flavor, source, None, BrowseSort::Popularity)
+            .await
+    }
+
+    /// Browse popular/featured addons by category & sort order, or search / resolve direct URLs.
+    pub async fn search_browse(
+        &self,
+        query: &str,
+        flavor: Flavor,
+        source: Option<ProviderKind>,
+        category_id: Option<u32>,
+        sort: BrowseSort,
     ) -> Result<Vec<SearchResult>> {
         let q = query.trim();
 
@@ -816,6 +1570,9 @@ impl WoWForgeEngine {
                     direct_download_url: det.download_uri,
                     file_name: det.file_name,
                     file_id: Some(wid),
+                    required_dependency_cf_ids: Vec::new(),
+                    funding_links: Vec::new(),
+                    categories: Vec::new(),
                 }]);
             }
             bail!("WoWInterface addon #{wid} was not found.");
@@ -896,6 +1653,9 @@ impl WoWForgeEngine {
                 direct_download_url: Some(q.to_string()),
                 file_name: Some(raw_name),
                 file_id: None,
+                required_dependency_cf_ids: Vec::new(),
+                funding_links: Vec::new(),
+                categories: Vec::new(),
             }]);
         }
 
@@ -963,6 +1723,16 @@ impl WoWForgeEngine {
                             },
                             file_name: best.as_ref().map(|f| f.file_name.clone()),
                             file_id: best.as_ref().map(|f| f.id),
+                            required_dependency_cf_ids: best
+                                .as_ref()
+                                .map(required_cf_dep_ids)
+                                .unwrap_or_default(),
+                            funding_links: Vec::new(),
+                            categories: m
+                                .categories
+                                .as_ref()
+                                .map(|cs| cs.iter().map(|c| c.name.clone()).collect())
+                                .unwrap_or_default(),
                         }]);
                     }
                 }
@@ -975,18 +1745,21 @@ impl WoWForgeEngine {
         let tukui = TukuiClient::new(&self.http);
 
         if matches!(source, None | Some(ProviderKind::CurseForge)) && cf.is_configured() {
-            if let Ok(cf_res) = cf.search(q, flavor, 30).await {
+            if let Ok(cf_res) = cf.search_browse(q, flavor, category_id, sort, 30).await {
                 results.extend(cf_res);
             }
         }
-        if matches!(source, None | Some(ProviderKind::WoWInterface)) {
-            if let Ok(w_res) = wowi.search(q, 20).await {
-                results.extend(w_res);
+        // When browsing by CurseForge category, don't mix unrelated WoWI/TukUI results
+        if category_id.is_none() {
+            if matches!(source, None | Some(ProviderKind::WoWInterface)) {
+                if let Ok(w_res) = wowi.search(q, 20).await {
+                    results.extend(w_res);
+                }
             }
-        }
-        if matches!(source, None | Some(ProviderKind::TukUI)) {
-            if let Ok(t_res) = tukui.search(q).await {
-                results.extend(t_res);
+            if matches!(source, None | Some(ProviderKind::TukUI)) {
+                if let Ok(t_res) = tukui.search(q).await {
+                    results.extend(t_res);
+                }
             }
         }
 
@@ -1074,7 +1847,13 @@ impl WoWForgeEngine {
             (addon.folders.clone(), addon.name.clone())
         };
 
-        let tmp_zip = installer::download_to_temp(&self.http, download_url, &entry.file_name).await?;
+        let tmp_zip = installer::download_to_temp_with_auth(
+            &self.http,
+            download_url,
+            &entry.file_name,
+            Some(&self.config.github_token),
+        )
+        .await?;
         let install_res = installer::install_zip_to_addons_dir(&tmp_zip, &addons_dir, &old_folders);
         let _ = std::fs::remove_file(&tmp_zip);
         let new_folders = install_res?;
@@ -1303,6 +2082,16 @@ impl WoWForgeEngine {
                             },
                             file_name: best.as_ref().map(|f| f.file_name.clone()),
                             file_id: best.as_ref().map(|f| f.id),
+                            required_dependency_cf_ids: best
+                                .as_ref()
+                                .map(required_cf_dep_ids)
+                                .unwrap_or_default(),
+                            funding_links: Vec::new(),
+                            categories: m
+                                .categories
+                                .as_ref()
+                                .map(|cs| cs.iter().map(|c| c.name.clone()).collect())
+                                .unwrap_or_default(),
                         });
                     }
                 }
@@ -1339,6 +2128,9 @@ impl WoWForgeEngine {
                             direct_download_url: det.download_uri,
                             file_name: det.file_name,
                             file_id: Some(wid),
+                            required_dependency_cf_ids: Vec::new(),
+                            funding_links: Vec::new(),
+                            categories: Vec::new(),
                         });
                     }
                 }
@@ -1553,6 +2345,16 @@ impl WoWForgeEngine {
             direct_download_url: direct_url,
             file_name: file_name.clone(),
             file_id: chosen_file.as_ref().map(|f| f.id).or(uri.file_id),
+            required_dependency_cf_ids: chosen_file
+                .as_ref()
+                .map(required_cf_dep_ids)
+                .unwrap_or_default(),
+            funding_links: Vec::new(),
+            categories: m
+                .categories
+                .as_ref()
+                .map(|cs| cs.iter().map(|c| c.name.clone()).collect())
+                .unwrap_or_default(),
         };
 
         Ok(uri_handler::ResolvedUriInstall {
@@ -1565,6 +2367,24 @@ impl WoWForgeEngine {
             via_github_fallback,
         })
     }
+}
+
+/// Detect an addon folder managed by the official Raider.IO desktop client.
+fn is_raiderio_client_addon(meta: &toc::TocMeta) -> bool {
+    if !meta.folder_name.eq_ignore_ascii_case("RaiderIO") {
+        return false;
+    }
+    let by_provider = meta
+        .addon_provider
+        .as_deref()
+        .map(|p| p.eq_ignore_ascii_case("raiderio-client"))
+        .unwrap_or(false);
+    let by_website = meta
+        .website
+        .as_deref()
+        .map(|w| w.to_ascii_lowercase().contains("raider.io"))
+        .unwrap_or(false);
+    by_provider || (by_website && meta.curseforge_id.is_none())
 }
 
 fn parse_direct_github_input(q: &str) -> Option<String> {
@@ -1699,5 +2519,76 @@ mod tests {
         );
         assert!(is_direct_zip_url("https://example.com/files/MyAddon-1.2.3.zip?dl=1"));
         assert!(!is_direct_zip_url("https://github.com/BigWigsMods/BigWigs"));
+    }
+
+    #[test]
+    fn scan_groups_x_part_of_detects_raiderio_and_hides_companion() {
+        let root = std::env::temp_dir().join(format!(
+            "wowforge-scan-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let addons_dir = root.join("_retail_/Interface/AddOns");
+        std::fs::create_dir_all(addons_dir.join("ParentMod")).unwrap();
+        std::fs::create_dir_all(addons_dir.join("SubPlugin")).unwrap();
+        std::fs::create_dir_all(addons_dir.join("RaiderIO")).unwrap();
+        std::fs::create_dir_all(addons_dir.join("RaiderIO_DB_US_M")).unwrap();
+        std::fs::create_dir_all(addons_dir.join("WoWForge_Companion")).unwrap();
+
+        std::fs::write(
+            addons_dir.join("ParentMod/ParentMod.toc"),
+            "## Interface: 120105\n## Title: ParentMod\n## Version: 1.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            addons_dir.join("SubPlugin/SubPlugin.toc"),
+            "## Interface: 120105\n## Title: SubPlugin\n## X-Part-Of: ParentMod\n",
+        )
+        .unwrap();
+        std::fs::write(
+            addons_dir.join("RaiderIO/RaiderIO.toc"),
+            "## Interface: 120105\n## Title: Raider.IO Mythic Plus\n## X-AddonProvider: raiderio-client\n## X-Website: https://raider.io\n",
+        )
+        .unwrap();
+        std::fs::write(
+            addons_dir.join("RaiderIO_DB_US_M/RaiderIO_DB_US_M.toc"),
+            "## Interface: 120105\n## Title: Raider.IO DB\n## Dependencies: RaiderIO\n",
+        )
+        .unwrap();
+        std::fs::write(
+            addons_dir.join("WoWForge_Companion/WoWForge_Companion.toc"),
+            "## Interface: 120105\n## Title: WoWForge Companion\n## X-AddonProvider: wowforge-app\n",
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.wow_roots = vec![root.clone()];
+        let mut engine = WoWForgeEngine {
+            config: cfg,
+            state: PersistedState::default(),
+            http: reqwest::Client::new(),
+        };
+
+        let scanned = engine.scan_flavor(Flavor::Retail).unwrap();
+        assert!(
+            !scanned.iter().any(|a| a.primary_folder == "WoWForge_Companion"),
+            "Companion addon should be hidden from user list"
+        );
+        let parent = scanned
+            .iter()
+            .find(|a| a.primary_folder == "ParentMod")
+            .expect("ParentMod found");
+        assert!(
+            parent.folders.iter().any(|f| f == "SubPlugin"),
+            "X-Part-Of sub-module should group under ParentMod"
+        );
+        let rio = scanned
+            .iter()
+            .find(|a| a.provider == ProviderKind::RaiderIO)
+            .expect("RaiderIO detected");
+        assert!(rio.externally_managed);
+        assert!(rio.ignored);
+        assert!(rio.folders.iter().any(|f| f == "RaiderIO_DB_US_M"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
