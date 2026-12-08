@@ -1,0 +1,91 @@
+name: Issue Triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auto-label and welcome new issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const text = `${issue.title || ""}\n${issue.body || ""}`.toLowerCase();
+
+            const labelCatalog = {
+              "needs-triage": { color: "fbca04", description: "New issue awaiting review" },
+              "bug": { color: "d73a4a", description: "Something isn't working" },
+              "enhancement": { color: "a2eeef", description: "New feature or request" },
+              "windows": { color: "0078d4", description: "Windows 10/11 specific" },
+              "linux": { color: "e95420", description: "Linux (Wayland/X11) specific" },
+              "provider/curseforge": { color: "f16436", description: "CurseForge API / distribution" },
+              "provider/github": { color: "8957e5", description: "GitHub Releases fallback" },
+              "ui": { color: "b48ee8", description: "Desktop UI / theme" },
+            };
+
+            const toAdd = new Set(["needs-triage"]);
+            if (/\b(bug|crash|error|fail|403|404|broken|freeze|panic)\b/.test(text)) {
+              toAdd.add("bug");
+            }
+            if (/\b(feature|request|support|suggestion|enhancement|add option)\b/.test(text)) {
+              toAdd.add("enhancement");
+            }
+            if (/\b(windows|win10|win11|\.exe|powershell|appdata|defender)\b/.test(text)) {
+              toAdd.add("windows");
+            }
+            if (/\b(linux|wayland|x11|hyprland|systemd|waybar|arch|ubuntu|omarchy)\b/.test(text)) {
+              toAdd.add("linux");
+            }
+            if (/\b(curseforge|api key|opt-out|allowmoddistribution)\b/.test(text)) {
+              toAdd.add("provider/curseforge");
+            }
+            if (/\b(github release|fallback|rate limit)\b/.test(text)) {
+              toAdd.add("provider/github");
+            }
+            if (/\b(ui|theme|palette|window|tray|font|button|modal)\b/.test(text)) {
+              toAdd.add("ui");
+            }
+
+            // Ensure labels exist before adding
+            for (const name of toAdd) {
+              const meta = labelCatalog[name];
+              if (!meta) continue;
+              try {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name,
+                  color: meta.color,
+                  description: meta.description,
+                });
+              } catch (err) {
+                if (err.status !== 422) core.info(`Label ensure note (${name}): ${err.message}`);
+              }
+            }
+
+            await github.rest.issues.addLabels({
+              owner,
+              repo,
+              issue_number: issue.number,
+              labels: Array.from(toAdd),
+            });
+
+            const isBug = toAdd.has("bug");
+            const body = isBug
+              ? `Thanks for opening this bug report, @${issue.user.login}!\n\n> **Note:** WoWForge is still very early and built in my free time, so responses and fixes happen when time permits.\n\nTo help speed up debugging, make sure your report includes your **OS**, **WoWForge version**, **WoW flavor**, and any relevant error output (with API keys stripped).`
+              : `Thanks for the suggestion, @${issue.user.login}!\n\n> **Note:** WoWForge is still very early and maintained in my free time, so new features are tackled when time permits. Pull requests are always welcome!`;
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issue.number,
+              body,
+            });

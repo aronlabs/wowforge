@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Latest Releases (Linux & Windows)
+    url: https://github.com/aronlabs/wowforge/releases
+    about: Grab the newest prebuilt Linux or Windows binary before reporting a bug.

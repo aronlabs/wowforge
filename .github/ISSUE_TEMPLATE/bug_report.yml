@@ -1,0 +1,69 @@
+name: Bug Report
+description: Report a crash, broken update, UI glitch, or provider issue in WoWForge
+title: "[Bug]: "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Thanks for reporting a bug! Note that WoWForge is an early-stage project maintained in my free time, so fixes happen when time permits.
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (Wayland)
+        - Linux (X11)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: WoWForge Version
+      description: Shown in the sidebar header or under Settings -> WoWForge App Updates
+      placeholder: "v0.2.5"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: flavors
+    attributes:
+      label: WoW Flavor(s) Affected
+      options:
+        - label: Retail (_retail_)
+        - label: WoW Forever (_forever_)
+        - label: Classic / MoP (_classic_)
+        - label: Classic Era (_classic_era_)
+        - label: TBC / Anniversary (_anniversary_)
+        - label: PTR / Beta
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and the addon(s) involved if applicable.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open WoWForge...
+        2. Click '...'
+        3. See error
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error Messages / CLI Output (optional)
+      description: Output from `wowforge-cli status` or `wowforge-cli check` (please strip any API keys!).
+      render: text

@@ -1,0 +1,37 @@
+name: Feature Request
+description: Suggest a new feature, provider, or UI improvement for WoWForge
+title: "[Feature]: "
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Feature ideas and PRs are welcome! Keep in mind WoWForge is maintained in my free time, so roadmap items are prioritized when time permits.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the workflow gap or annoyance you're running into.
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: How should it work in the UI, tray, or CLI?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform Scope
+      options:
+        - Both Linux & Windows
+        - Windows only
+        - Linux only
+        - CLI only
+    validations:
+      required: false
