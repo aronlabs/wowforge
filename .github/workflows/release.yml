@@ -108,6 +108,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout for changelog
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -119,9 +122,6 @@ jobs:
           cd dist
           sha256sum wowforge-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
-
-      - name: Checkout for changelog
-        uses: actions/checkout@v4
 
       - name: Create GitHub Release
         env:
