@@ -589,14 +589,27 @@ impl WoWForgeApp {
         flavor: Flavor,
         path: PathBuf,
         target_id: Option<String>,
+        delete_if_configured: bool,
     ) {
         match WoWForgeEngine::load() {
             Ok(mut engine) => {
                 match engine.install_local_zip(flavor, &path, target_id.as_deref()) {
                     Ok(msg) => {
+                        let deleted_note = if delete_if_configured && self.config.delete_zip_after_install {
+                            if std::fs::remove_file(&path).is_ok() {
+                                " (removed zip from Downloads)"
+                            } else {
+                                ""
+                            }
+                        } else {
+                            ""
+                        };
                         self.state = engine.state;
                         self.refresh_downloads();
-                        self.set_toast(format!("[{}] {}", flavor.label(), msg), false);
+                        self.set_toast(
+                            format!("[{}] {}{}", flavor.label(), msg, deleted_note),
+                            false,
+                        );
                     }
                     Err(e) => self.set_toast(format!("Zip install failed: {e}"), true),
                 }
@@ -755,7 +768,7 @@ impl WoWForgeApp {
                 .collect()
         });
         for path in dropped {
-            self.install_local_zip_now(self.active_flavor, path, None);
+            self.install_local_zip_now(self.active_flavor, path, None, false);
         }
     }
 }
@@ -828,7 +841,7 @@ impl eframe::App for WoWForgeApp {
                 let dl_count = self
                     .download_zips
                     .iter()
-                    .filter(|z| self.zip_matches_flavor(z, self.active_flavor))
+                    .filter(|z| !z.already_installed && self.zip_matches_flavor(z, self.active_flavor))
                     .count();
                 if nav_item(
                     ui,
@@ -2120,9 +2133,20 @@ impl WoWForgeApp {
                 .clicked()
                 {
                     let path = PathBuf::from(self.manual_zip_path.trim());
-                    self.install_local_zip_now(self.active_flavor, path, None);
+                    self.install_local_zip_now(self.active_flavor, path, None, false);
                     self.manual_zip_path.clear();
                 }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if capsule_toggle(ui, p, &mut self.config.delete_zip_after_install).changed() {
+                    self.save_config_and_state();
+                }
+                ui.label(
+                    RichText::new("Delete .zip from Downloads automatically after installing")
+                        .size(12.0)
+                        .color(p.text_secondary),
+                );
             });
         });
 
@@ -2157,6 +2181,7 @@ impl WoWForgeApp {
         }
 
         let mut install_req: Option<(Flavor, PathBuf, Option<String>)> = None;
+        let mut delete_req: Option<PathBuf> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -2187,7 +2212,14 @@ impl WoWForgeApp {
                                     for &fl in &z.supported_flavors {
                                         pill_badge(ui, fl.label(), p.secondary, p.secondary_bg);
                                     }
-                                    if let Some(ref mname) = z.matched_addon_name {
+                                    if z.already_installed {
+                                        pill_badge(
+                                            ui,
+                                            "Already Installed",
+                                            p.success,
+                                            p.success_bg,
+                                        );
+                                    } else if let Some(ref mname) = z.matched_addon_name {
                                         let m_fl = z
                                             .matched_flavor
                                             .map(|f| format!(" ({})", f.label()))
@@ -2211,13 +2243,28 @@ impl WoWForgeApp {
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if tinted_pill_button(
+                                    ui,
+                                    p,
+                                    "Delete Zip",
+                                    p.danger,
+                                    p.danger_bg,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    delete_req = Some(z.path.clone());
+                                }
                                 let same_match = z.matched_flavor == Some(target_flavor);
-                                let label = if same_match && z.matched_addon_id.is_some() {
+                                let label = if z.already_installed {
+                                    format!("Reinstall in {}", target_flavor.label())
+                                } else if same_match && z.matched_addon_id.is_some() {
                                     format!("Update in {}", target_flavor.label())
                                 } else {
                                     format!("Install to {}", target_flavor.label())
                                 };
-                                if pill_button(ui, p, &label, true, true).clicked() {
+                                if pill_button(ui, p, &label, !z.already_installed, true).clicked()
+                                {
                                     let aid = if same_match {
                                         z.matched_addon_id.clone()
                                     } else {
@@ -2233,7 +2280,21 @@ impl WoWForgeApp {
             });
 
         if let Some((fl, path, target)) = install_req {
-            self.install_local_zip_now(fl, path, target);
+            self.install_local_zip_now(fl, path, target, true);
+        }
+        if let Some(path) = delete_req {
+            let fname = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    self.refresh_downloads();
+                    self.set_toast(format!("Deleted {fname} from Downloads"), false);
+                }
+                Err(e) => self.set_toast(format!("Failed to delete {fname}: {e}"), true),
+            }
         }
     }
 

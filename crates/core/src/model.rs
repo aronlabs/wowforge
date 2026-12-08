@@ -438,6 +438,9 @@ pub struct LocalZipCandidate {
     pub matched_addon_name: Option<String>,
     #[serde(default)]
     pub matched_flavor: Option<Flavor>,
+    /// True if the matched addon already has this exact filename installed on disk.
+    #[serde(default)]
+    pub already_installed: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -348,12 +348,18 @@ pub fn scan_downloads_for_addon_zips(
             .map(DateTime::<Utc>::from)
             .unwrap_or_else(|_| Utc::now());
 
+        let file_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let already_installed = matched_addon
+            .and_then(|a| a.file_name_on_disk.as_deref())
+            .map(|disk| disk.eq_ignore_ascii_case(&file_name))
+            .unwrap_or(false);
+
         out.push(LocalZipCandidate {
-            file_name: path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
+            file_name,
             path,
             size_bytes: meta.len(),
             modified_at,
@@ -363,6 +369,7 @@ pub fn scan_downloads_for_addon_zips(
             matched_addon_id: matched_addon.map(|a| a.id.clone()),
             matched_addon_name: matched_addon.map(|a| a.name.clone()),
             matched_flavor,
+            already_installed,
         });
     }
 

@@ -49,6 +49,10 @@ pub struct Config {
     /// Automatically check GitHub Releases for new WoWForge versions on startup.
     #[serde(default = "default_true")]
     pub check_app_updates: bool,
+
+    /// Automatically delete a `.zip` from Downloads after installing it via the Downloads tab.
+    #[serde(default = "default_true")]
+    pub delete_zip_after_install: bool,
 }
 
 fn default_palette() -> String {
@@ -77,6 +81,7 @@ impl Default for Config {
             theme_palette: default_palette(),
             auto_update_enabled: false,
             check_app_updates: true,
+            delete_zip_after_install: true,
         }
     }
 }
