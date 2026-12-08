@@ -187,6 +187,7 @@ pub fn import_from_curseforge() -> BTreeMap<Flavor, Vec<InstalledAddon>> {
                     .map(ReleaseChannel::from_cf_preference)
                     .unwrap_or_default(),
                 ignored: a.is_locked.unwrap_or(false),
+                auto_update_disabled: false,
                 allow_cf_distribution: a.allow_mod_distribution,
                 installed_at: a.date_installed,
                 file_name_on_disk: file_name,

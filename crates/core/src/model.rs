@@ -244,6 +244,9 @@ pub struct InstalledAddon {
     pub channel: ReleaseChannel,
     #[serde(default)]
     pub ignored: bool,
+    /// Exclude this individual addon from automatic updates (manual Update button still works).
+    #[serde(default)]
+    pub auto_update_disabled: bool,
     #[serde(default)]
     pub allow_cf_distribution: Option<bool>,
     #[serde(default)]
@@ -272,6 +275,74 @@ impl InstalledAddon {
             .as_ref()
             .map(|u| u.is_newer && u.download_url.is_none() && u.manual_download_url.is_some())
             .unwrap_or(false)
+    }
+
+    pub fn is_auto_update_eligible(&self) -> bool {
+        if self.ignored || self.auto_update_disabled {
+            return false;
+        }
+        self.latest_update
+            .as_ref()
+            .map(|u| u.is_newer && u.download_url.is_some())
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_addon(ignored: bool, auto_disabled: bool, has_direct_url: bool) -> InstalledAddon {
+        InstalledAddon {
+            id: "cf:1".into(),
+            name: "Sample".into(),
+            author: "Author".into(),
+            notes: String::new(),
+            version: "1.0".into(),
+            primary_folder: "Sample".into(),
+            folders: vec!["Sample".into()],
+            provider: ProviderKind::CurseForge,
+            curseforge_id: Some(1),
+            curseforge_file_id: Some(10),
+            curseforge_slug: None,
+            github_repo: None,
+            wowi_id: None,
+            wago_id: None,
+            tukui_slug: None,
+            website_url: None,
+            source_url: None,
+            channel: ReleaseChannel::Stable,
+            ignored,
+            auto_update_disabled: auto_disabled,
+            allow_cf_distribution: Some(true),
+            installed_at: None,
+            file_name_on_disk: None,
+            latest_update: Some(AddonUpdate {
+                provider: ProviderKind::CurseForge,
+                latest_version: "2.0".into(),
+                latest_file_id: Some(20),
+                file_name: "Sample-2.0.zip".into(),
+                download_url: if has_direct_url {
+                    Some("https://example.invalid/Sample-2.0.zip".into())
+                } else {
+                    None
+                },
+                manual_download_url: Some("https://example.invalid/download".into()),
+                published_at: None,
+                changelog: None,
+                is_newer: true,
+                via_fallback: false,
+                fallback_note: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn auto_update_eligibility_respects_per_addon_exclusion() {
+        assert!(sample_addon(false, false, true).is_auto_update_eligible());
+        assert!(!sample_addon(false, true, true).is_auto_update_eligible());
+        assert!(!sample_addon(true, false, true).is_auto_update_eligible());
+        assert!(!sample_addon(false, false, false).is_auto_update_eligible());
     }
 }
 

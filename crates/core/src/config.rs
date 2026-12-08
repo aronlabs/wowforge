@@ -41,6 +41,10 @@ pub struct Config {
     /// Dark-mode color palette: "plum" (default), "slate", "crimson", or "emerald".
     #[serde(default = "default_palette")]
     pub theme_palette: String,
+
+    /// Automatically download and install eligible direct updates during background/scheduled checks.
+    #[serde(default)]
+    pub auto_update_enabled: bool,
 }
 
 fn default_palette() -> String {
@@ -67,6 +71,7 @@ impl Default for Config {
             downloads_dir: None,
             imported_curseforge_once: false,
             theme_palette: default_palette(),
+            auto_update_enabled: false,
         }
     }
 }

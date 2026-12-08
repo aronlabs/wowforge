@@ -238,6 +238,7 @@ impl WoWForgeEngine {
                 source_url: None,
                 channel: Default::default(),
                 ignored: false,
+                auto_update_disabled: false,
                 allow_cf_distribution: None,
                 installed_at: None,
                 file_name_on_disk: None,
@@ -299,6 +300,7 @@ impl WoWForgeEngine {
                 source_url: None,
                 channel: Default::default(),
                 ignored: false,
+                auto_update_disabled: false,
                 allow_cf_distribution: None,
                 installed_at: None,
                 file_name_on_disk: None,
@@ -459,6 +461,31 @@ impl WoWForgeEngine {
         Ok(updates_found)
     }
 
+    /// Install all eligible direct updates in `flavor`, skipping ignored addons and
+    /// any addon with `auto_update_disabled = true`. Returns updated addon names.
+    pub async fn auto_update_eligible(&mut self, flavor: Flavor) -> Result<Vec<String>> {
+        let targets: Vec<(String, String)> = self
+            .state
+            .flavors
+            .get(&flavor)
+            .map(|list| {
+                list.iter()
+                    .filter(|a| a.is_auto_update_eligible())
+                    .map(|a| (a.id.clone(), a.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut updated = Vec::new();
+        for (id, name) in targets {
+            match self.update_addon(flavor, &id).await {
+                Ok(_) => updated.push(name),
+                Err(e) => tracing::warn!("Auto-update failed for {name}: {e}"),
+            }
+        }
+        Ok(updated)
+    }
+
     /// Download and atomically install an update for `addon_id` in `flavor`.
     pub async fn update_addon(&mut self, flavor: Flavor, addon_id: &str) -> Result<String> {
         let addons_dir = self
@@ -596,6 +623,7 @@ impl WoWForgeEngine {
             source_url: None,
             channel: Default::default(),
             ignored: false,
+            auto_update_disabled: false,
             allow_cf_distribution: Some(item.allow_distribution),
             installed_at: Some(Utc::now()),
             file_name_on_disk: Some(file_name),

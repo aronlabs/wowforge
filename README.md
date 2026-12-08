@@ -11,7 +11,7 @@ A fast, lightweight, native Rust World of Warcraft addon manager for **Linux (Wa
   - **Automatic GitHub Releases & WoWInterface fallback** for addons that opt out of 3rd-party CurseForge API downloads (`allowModDistribution: false`)
   - **TukUI / ElvUI** open catalog
   - **1-click Browser Download + `~/Downloads` auto-detector & drag-and-drop `.zip` installer** for CurseForge-exclusive opt-out addons
-- **Safe atomic installs:** Replaces only the addon's tracked folders — never touches `WTF/` or `SavedVariables/`, with built-in 1-click `WTF/` zip backup.
+- **Safe atomic installs & optional auto-updates:** Replaces only the addon's tracked folders — never touches `WTF/` or `SavedVariables/`, with built-in 1-click `WTF/` zip backup, optional global auto-updates (in Settings or the system tray), and per-addon **Auto-Update** exclusions (`Manual Only`).
 - **One-click CurseForge migration:** Automatically reads CurseForge's `AddonGameInstance.json` (read-only) on first launch so all existing addons are tracked immediately.
 
 ## Screenshots

@@ -65,6 +65,19 @@ enum Cmd {
     SetKey { key: String },
     /// Save optional GitHub personal access token
     SetGithubToken { token: String },
+    /// Enable or disable global automatic updates (on|off)
+    AutoUpdate {
+        /// "on" or "off"
+        mode: String,
+    },
+    /// Exclude or include a specific addon from automatic updates
+    AutoUpdateAddon {
+        addon: String,
+        /// "on" or "off"
+        mode: String,
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+    },
     /// Create a timestamped backup zip of a flavor's WTF directory
     BackupWtf {
         #[arg(long, default_value = "retail")]
@@ -365,6 +378,53 @@ async fn main() -> Result<()> {
             engine.config.github_token = token.trim().to_string();
             engine.config.save()?;
             println!("GitHub token saved.");
+        }
+        Cmd::AutoUpdate { mode } => {
+            let enable = match mode.to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" | "enable" => true,
+                "off" | "false" | "0" | "disable" => false,
+                _ => bail!("Expected 'on' or 'off'"),
+            };
+            engine.config.auto_update_enabled = enable;
+            engine.config.save()?;
+            println!(
+                "Global auto-update: {}",
+                if enable { "ON" } else { "OFF" }
+            );
+        }
+        Cmd::AutoUpdateAddon {
+            addon,
+            mode,
+            flavor,
+        } => {
+            let enable = match mode.to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" | "enable" => true,
+                "off" | "false" | "0" | "disable" => false,
+                _ => bail!("Expected 'on' or 'off'"),
+            };
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            let list = engine
+                .state
+                .flavors
+                .get_mut(&f)
+                .context("Flavor not found")?;
+            let item = list
+                .iter_mut()
+                .find(|a| {
+                    a.id.eq_ignore_ascii_case(&addon)
+                        || a.name.eq_ignore_ascii_case(&addon)
+                        || a.primary_folder.eq_ignore_ascii_case(&addon)
+                })
+                .with_context(|| format!("Addon '{addon}' not found in {}", f.label()))?;
+            item.auto_update_disabled = !enable;
+            let name = item.name.clone();
+            wowforge_core::config::Config::save_state(&engine.state)?;
+            println!(
+                "{} ({}): auto-update {}",
+                name,
+                f.label(),
+                if enable { "ON" } else { "OFF (Manual Only)" }
+            );
         }
         Cmd::BackupWtf { flavor } => {
             let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;

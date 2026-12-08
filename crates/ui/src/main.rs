@@ -30,6 +30,7 @@ enum Tab {
 enum AddonFilter {
     All,
     Updates,
+    ManualOnly,
     Fallback,
     BrowserOnly,
     Ignored,
@@ -210,20 +211,56 @@ impl WoWForgeApp {
     }
 
     fn spawn_check_updates(&mut self, flavor: Flavor, ctx: egui::Context) {
-        self.busy_label = Some(format!("Checking {} updates…", flavor.label()));
+        self.busy_label = Some(if self.config.auto_update_enabled {
+            format!("Checking & auto-updating {}…", flavor.label())
+        } else {
+            format!("Checking {} updates…", flavor.label())
+        });
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let res = async {
                 let mut engine = WoWForgeEngine::load()?;
                 let n = engine.check_updates(flavor).await?;
+                let auto_updated = if engine.config.auto_update_enabled {
+                    engine.auto_update_eligible(flavor).await.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let remaining = engine
+                    .state
+                    .flavors
+                    .get(&flavor)
+                    .map(|list| list.iter().filter(|a| a.has_update()).count())
+                    .unwrap_or(0);
                 let flavors = engine.detected_flavors();
                 let downloads = engine.scan_downloads(flavor);
-                Ok::<_, anyhow::Error>((engine.config, engine.state, flavors, downloads, n))
+                Ok::<_, anyhow::Error>((
+                    engine.config,
+                    engine.state,
+                    flavors,
+                    downloads,
+                    n,
+                    auto_updated,
+                    remaining,
+                ))
             }
             .await;
             match res {
-                Ok((config, state, flavors, downloads, n)) => {
-                    let msg = if n > 0 {
+                Ok((config, state, flavors, downloads, n, auto_updated, remaining)) => {
+                    let msg = if !auto_updated.is_empty() && remaining > 0 {
+                        format!(
+                            "{}: auto-updated {} addon(s); {} manual/opt-out remaining",
+                            flavor.label(),
+                            auto_updated.len(),
+                            remaining
+                        )
+                    } else if !auto_updated.is_empty() {
+                        format!(
+                            "{}: auto-updated {} addon(s)",
+                            flavor.label(),
+                            auto_updated.len()
+                        )
+                    } else if n > 0 {
                         format!("{}: {} update(s) available", flavor.label(), n)
                     } else {
                         format!("{}: all checked addons are up to date", flavor.label())
@@ -842,6 +879,7 @@ impl WoWForgeApp {
             for (filt, label) in [
                 (AddonFilter::All, "All"),
                 (AddonFilter::Updates, "Updates"),
+                (AddonFilter::ManualOnly, "Manual Only"),
                 (AddonFilter::Fallback, "GitHub Fallback"),
                 (AddonFilter::BrowserOnly, "CF Opt-Out"),
                 (AddonFilter::Ignored, "Ignored"),
@@ -882,6 +920,7 @@ impl WoWForgeApp {
                 let filt_ok = match self.addon_filter {
                     AddonFilter::All => true,
                     AddonFilter::Updates => a.has_update(),
+                    AddonFilter::ManualOnly => a.auto_update_disabled,
                     AddonFilter::Fallback => a
                         .latest_update
                         .as_ref()
@@ -922,6 +961,7 @@ impl WoWForgeApp {
         let mut do_changelog: Option<InstalledAddon> = None;
         let mut do_set_channel: Option<(String, ReleaseChannel)> = None;
         let mut do_toggle_ignore: Option<String> = None;
+        let mut do_toggle_auto: Option<String> = None;
         let mut do_save_github: Option<(String, String)> = None;
         let mut do_remove: Option<String> = None;
         let mut do_open_url: Option<(String, bool)> = None;
@@ -979,14 +1019,24 @@ impl WoWForgeApp {
 
                                     if addon.ignored {
                                         pill_badge(ui, "Ignored", p.text_muted, p.bg_card_alt);
-                                    } else if addon.allow_cf_distribution == Some(false)
-                                        && addon
-                                            .latest_update
-                                            .as_ref()
-                                            .and_then(|u| u.download_url.as_ref())
-                                            .is_none()
-                                    {
-                                        pill_badge(ui, "CF Opt-Out", p.warning, p.warning_bg);
+                                    } else {
+                                        if addon.auto_update_disabled {
+                                            pill_badge(
+                                                ui,
+                                                "Manual Only",
+                                                p.text_secondary,
+                                                p.bg_card_alt,
+                                            );
+                                        }
+                                        if addon.allow_cf_distribution == Some(false)
+                                            && addon
+                                                .latest_update
+                                                .as_ref()
+                                                .and_then(|u| u.download_url.as_ref())
+                                                .is_none()
+                                        {
+                                            pill_badge(ui, "CF Opt-Out", p.warning, p.warning_bg);
+                                        }
                                     }
                                 });
 
@@ -1159,6 +1209,25 @@ impl WoWForgeApp {
 
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
+                                let mut auto_on = !addon.auto_update_disabled;
+                                if capsule_toggle(ui, p, &mut auto_on).changed() {
+                                    do_toggle_auto = Some(addon.id.clone());
+                                }
+                                ui.label(
+                                    RichText::new(if auto_on {
+                                        "Auto-Update: On"
+                                    } else {
+                                        "Auto-Update: Off (Manual Only)"
+                                    })
+                                    .size(12.0)
+                                    .color(if auto_on {
+                                        p.text_primary
+                                    } else {
+                                        p.warning
+                                    }),
+                                );
+
+                                ui.add_space(12.0);
                                 if tinted_pill_button(
                                     ui,
                                     p,
@@ -1244,6 +1313,27 @@ impl WoWForgeApp {
                 }
             }
             self.save_config_and_state();
+        }
+        if let Some(id) = do_toggle_auto {
+            let mut toast_msg = None;
+            if let Some(list) = self.state.flavors.get_mut(&self.active_flavor) {
+                if let Some(a) = list.iter_mut().find(|a| a.id == id) {
+                    a.auto_update_disabled = !a.auto_update_disabled;
+                    toast_msg = Some(format!(
+                        "{}: auto-update {}",
+                        a.name,
+                        if a.auto_update_disabled {
+                            "turned OFF (Manual Only)"
+                        } else {
+                            "turned ON"
+                        }
+                    ));
+                }
+            }
+            self.save_config_and_state();
+            if let Some(m) = toast_msg {
+                self.set_toast(m, false);
+            }
         }
         if let Some((id, repo)) = do_save_github {
             let trimmed = repo.trim().to_string();
@@ -1898,23 +1988,52 @@ impl WoWForgeApp {
 
                 ui.add_space(12.0);
 
-                // 3. Background Tray Daemon
+                // 3. Auto-Updates & Background Tray Daemon
                 card_frame(p).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Background System Tray")
+                            RichText::new("Auto-Updates & Background System Tray")
                                 .size(15.0)
                                 .strong()
                                 .color(p.text_primary),
                         );
                         if self.tray_running {
-                            pill_badge(ui, "Running (~10 MB)", p.success, p.success_bg);
+                            pill_badge(ui, "Tray Running (~10 MB)", p.success, p.success_bg);
                         } else {
-                            pill_badge(ui, "Stopped (0 MB)", p.text_muted, p.bg_card_alt);
+                            pill_badge(ui, "Tray Stopped (0 MB)", p.text_muted, p.bg_card_alt);
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        if capsule_toggle(ui, p, &mut self.config.auto_update_enabled).changed() {
+                            self.save_config_and_state();
+                            let msg = if self.config.auto_update_enabled {
+                                "Auto-update enabled — eligible addons will update automatically"
+                            } else {
+                                "Auto-update disabled — updates will wait for manual confirmation"
+                            };
+                            self.set_toast(msg, false);
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Automatically install eligible addon updates")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Applies during background tray checks and when clicking Check Updates. Turn off individually per addon under My Addons -> Options.",
+                                )
+                                .size(11.5)
+                                .color(p.text_muted),
+                            );
+                        });
+                    });
+
+                    ui.add_space(10.0);
 
                     ui.horizontal(|ui| {
                         ui.label(

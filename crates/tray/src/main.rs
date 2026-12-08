@@ -11,6 +11,7 @@ pub(crate) struct TraySnapshot {
     pub pending_updates: usize,
     pub direct_updates: usize,
     pub checking: bool,
+    pub auto_update_enabled: bool,
     pub status_line: String,
 }
 
@@ -18,6 +19,7 @@ pub(crate) struct TraySnapshot {
 pub(crate) enum TrayCmd {
     CheckNow,
     UpdateAll,
+    ToggleAutoUpdate,
     Quit,
 }
 
@@ -145,6 +147,7 @@ pub(crate) fn render_tray_rgba(has_updates: bool) -> Vec<u8> {
 pub(crate) fn seed_snapshot(snap: &Arc<RwLock<TraySnapshot>>) {
     if let Ok(engine) = WoWForgeEngine::load() {
         let mut s = snap.write().unwrap();
+        s.auto_update_enabled = engine.config.auto_update_enabled;
         for list in engine.state.flavors.values() {
             s.total_addons += list.len();
             for a in list {
@@ -163,6 +166,20 @@ pub(crate) fn seed_snapshot(snap: &Arc<RwLock<TraySnapshot>>) {
     }
 }
 
+pub(crate) fn toggle_auto_update(snap: &Arc<RwLock<TraySnapshot>>) -> bool {
+    let next = if let Ok(mut engine) = WoWForgeEngine::load() {
+        engine.config.auto_update_enabled = !engine.config.auto_update_enabled;
+        let _ = engine.config.save();
+        engine.config.auto_update_enabled
+    } else {
+        let s = snap.read().unwrap();
+        !s.auto_update_enabled
+    };
+    let mut s = snap.write().unwrap();
+    s.auto_update_enabled = next;
+    next
+}
+
 pub(crate) async fn run_check(snap: &Arc<RwLock<TraySnapshot>>, notify: bool) {
     {
         let mut s = snap.write().unwrap();
@@ -170,12 +187,19 @@ pub(crate) async fn run_check(snap: &Arc<RwLock<TraySnapshot>>, notify: bool) {
     }
     let res = async {
         let mut engine = WoWForgeEngine::load()?;
+        let auto_on = engine.config.auto_update_enabled;
         let flavors = engine.detected_flavors();
         let mut total_addons = 0usize;
         let mut pending = 0usize;
         let mut direct = 0usize;
+        let mut auto_updated: Vec<String> = Vec::new();
         for d in flavors {
             let _ = engine.check_updates(d.flavor).await;
+            if auto_on {
+                if let Ok(names) = engine.auto_update_eligible(d.flavor).await {
+                    auto_updated.extend(names);
+                }
+            }
             if let Some(list) = engine.state.flavors.get(&d.flavor) {
                 total_addons += list.len();
                 for a in list {
@@ -192,11 +216,13 @@ pub(crate) async fn run_check(snap: &Arc<RwLock<TraySnapshot>>, notify: bool) {
                 }
             }
         }
-        Ok::<(usize, usize, usize, bool), anyhow::Error>((
+        Ok::<(usize, usize, usize, bool, bool, Vec<String>), anyhow::Error>((
             total_addons,
             pending,
             direct,
             engine.config.tray_notifications,
+            auto_on,
+            auto_updated,
         ))
     }
     .await;
@@ -204,21 +230,48 @@ pub(crate) async fn run_check(snap: &Arc<RwLock<TraySnapshot>>, notify: bool) {
     let mut s = snap.write().unwrap();
     s.checking = false;
     match res {
-        Ok((total, pending, direct, allow_notify)) => {
+        Ok((total, pending, direct, allow_notify, auto_on, auto_updated)) => {
             let prev = s.pending_updates;
             s.total_addons = total;
             s.pending_updates = pending;
             s.direct_updates = direct;
-            s.status_line = if pending > 0 {
+            s.auto_update_enabled = auto_on;
+            s.status_line = if !auto_updated.is_empty() && pending > 0 {
+                format!(
+                    "Auto-updated {} · {} manual/opt-out left",
+                    auto_updated.len(),
+                    pending
+                )
+            } else if !auto_updated.is_empty() {
+                format!("Auto-updated {} addon(s)", auto_updated.len())
+            } else if pending > 0 {
                 format!("{pending} updates available ({direct} direct) across {total} addons")
             } else {
                 format!("All {total} addons up to date")
             };
-            if notify && allow_notify && pending > 0 && pending != prev {
-                send_notification(
-                    "WoW Addon Updates Available",
-                    &format!("{pending} addon update(s) ready in WoWForge."),
-                );
+            if notify && allow_notify {
+                if !auto_updated.is_empty() {
+                    let preview: String = auto_updated
+                        .iter()
+                        .take(4)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let extra = if auto_updated.len() > 4 {
+                        format!(" (+{} more)", auto_updated.len() - 4)
+                    } else {
+                        String::new()
+                    };
+                    send_notification(
+                        "WoWForge Auto-Updated Addons",
+                        &format!("Updated {}{extra}", preview),
+                    );
+                } else if pending > 0 && pending != prev {
+                    send_notification(
+                        "WoW Addon Updates Available",
+                        &format!("{pending} addon update(s) ready in WoWForge."),
+                    );
+                }
             }
         }
         Err(e) => {
@@ -383,6 +436,18 @@ mod platform {
                     ..Default::default()
                 }
                 .into(),
+                StandardItem {
+                    label: if s.auto_update_enabled {
+                        "Auto-Update: ON".into()
+                    } else {
+                        "Auto-Update: OFF".into()
+                    },
+                    activate: Box::new(|this: &mut Self| {
+                        let _ = this.tx.send(TrayCmd::ToggleAutoUpdate);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
                 MenuItem::Separator,
                 StandardItem {
                     label: "Quit Tray".into(),
@@ -432,6 +497,13 @@ mod platform {
                             }
                             TrayCmd::UpdateAll => {
                                 run_update_all(&snap).await;
+                                handle.update(|_| {}).await;
+                            }
+                            TrayCmd::ToggleAutoUpdate => {
+                                let enabled = toggle_auto_update(&snap);
+                                if enabled {
+                                    run_check(&snap, true).await;
+                                }
                                 handle.update(|_| {}).await;
                             }
                             TrayCmd::Quit => {
@@ -499,6 +571,13 @@ mod platform {
                                     run_update_all(&snap_bg).await;
                                     dirty_bg.store(true, Ordering::Relaxed);
                                 }
+                                TrayCmd::ToggleAutoUpdate => {
+                                    let enabled = toggle_auto_update(&snap_bg);
+                                    if enabled {
+                                        run_check(&snap_bg, true).await;
+                                    }
+                                    dirty_bg.store(true, Ordering::Relaxed);
+                                }
                                 TrayCmd::Quit => {
                                     quit_bg.store(true, Ordering::Relaxed);
                                     break;
@@ -515,6 +594,7 @@ mod platform {
         let open_item = MenuItem::new("Open WoWForge", true, None);
         let check_item = MenuItem::new("Check for Updates Now", true, None);
         let update_item = MenuItem::new("Update All", false, None);
+        let auto_item = MenuItem::new("Auto-Update: OFF", true, None);
         let quit_item = MenuItem::new("Quit Tray", true, None);
 
         let menu = Menu::new();
@@ -523,6 +603,7 @@ mod platform {
         let _ = menu.append(&open_item);
         let _ = menu.append(&check_item);
         let _ = menu.append(&update_item);
+        let _ = menu.append(&auto_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit_item);
 
@@ -552,6 +633,8 @@ mod platform {
                     let _ = tx.send(TrayCmd::CheckNow);
                 } else if ev.id == update_item.id() {
                     let _ = tx.send(TrayCmd::UpdateAll);
+                } else if ev.id == auto_item.id() {
+                    let _ = tx.send(TrayCmd::ToggleAutoUpdate);
                 } else if ev.id == quit_item.id() {
                     let _ = tx.send(TrayCmd::Quit);
                     quit_flag.store(true, Ordering::Relaxed);
@@ -587,6 +670,11 @@ mod platform {
                     format!("Update All ({})", s.direct_updates)
                 } else {
                     "Update All".into()
+                });
+                auto_item.set_text(if s.auto_update_enabled {
+                    "Auto-Update: ON"
+                } else {
+                    "Auto-Update: OFF"
                 });
                 let tip = if s.pending_updates > 0 {
                     format!("WoWForge — {} update(s) available", s.pending_updates)
