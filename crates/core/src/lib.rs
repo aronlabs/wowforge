@@ -401,11 +401,18 @@ impl WoWForgeEngine {
                 }
             }
 
-            // B) Only call GitHub / WoWInterface fallback when CurseForge wasn't available OR
-            // CurseForge reports a newer update whose author opted out (`download_url == None`).
-            // This avoids burning GitHub's unauthenticated rate limit on already up-to-date addons.
+            // B) Only call GitHub / WoWInterface fallback when:
+            //    1. CurseForge wasn't matched at all (no key or non-CF addon), OR
+            //    2. CurseForge matched the addon and reported a newer update whose author
+            //       opted out of 3rd-party API downloads (`download_url == None`).
+            //    If CurseForge matched the addon (`cf_found`) and it simply has no file for
+            //    this WoW flavor, do NOT fall back to unrelated GitHub monorepo releases.
+            let cf_found = addon
+                .curseforge_id
+                .map(|id| cf_mods.contains_key(&id))
+                .unwrap_or(false);
             let needs_direct = match &resolved {
-                None => true,
+                None => !cf_found,
                 Some(u) => u.is_newer && u.download_url.is_none(),
             };
 

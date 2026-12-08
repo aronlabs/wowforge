@@ -126,7 +126,15 @@ fn pick_zip_asset(assets: &[GhAsset], flavor: Flavor) -> Option<&GhAsset> {
         .iter()
         .filter(|a| {
             let n = a.name.to_ascii_lowercase();
-            n.ends_with(".zip") && !n.contains("nolib") && !n.contains("source")
+            n.ends_with(".zip")
+                && !n.contains("nolib")
+                && !n.contains("source")
+                && !n.contains("windows")
+                && !n.contains("macos")
+                && !n.contains("darwin")
+                && !n.contains("linux")
+                && !n.contains("win64")
+                && !n.contains("x86_64")
         })
         .collect();
     if zips.is_empty() {
