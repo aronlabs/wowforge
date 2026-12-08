@@ -1,0 +1,377 @@
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use wowforge_core::model::{Flavor, ProviderKind};
+use wowforge_core::providers::curseforge::CurseForgeClient;
+use wowforge_core::providers::github::GitHubClient;
+use wowforge_core::providers::tukui::TukuiClient;
+use wowforge_core::providers::wowi::WowiClient;
+use wowforge_core::WoWForgeEngine;
+
+#[derive(Parser)]
+#[command(name = "wowforge-cli", version, about = "Fast native Rust World of Warcraft addon manager")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Show detected WoW installations, addon counts, and API status
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scan WoW AddOns folders and refresh local metadata
+    Scan {
+        #[arg(long)]
+        flavor: Option<String>,
+    },
+    /// Import tracked addons (read-only) from CurseForge App's AddonGameInstance.json
+    ImportCf,
+    /// Check for addon updates across CurseForge + GitHub/WoWI/TukUI
+    Check {
+        #[arg(long)]
+        flavor: Option<String>,
+    },
+    /// Install available updates for one addon or all addons
+    Update {
+        #[arg(long)]
+        flavor: Option<String>,
+        /// Specific addon name or id (omit to update all)
+        addon: Option<String>,
+    },
+    /// Search addons across CurseForge, WoWInterface, TukUI, or inspect a GitHub owner/repo
+    Search {
+        query: String,
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// Install an addon by `cf:<id>`, `gh:<owner/repo>`, `wowi:<id>`, `tukui:<slug>`, or local `.zip`
+    Install {
+        target: String,
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+    },
+    /// Remove an installed addon's folders (never touches WTF/SavedVariables)
+    Remove {
+        addon: String,
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+    },
+    /// Save CurseForge API key and verify connectivity
+    SetKey { key: String },
+    /// Save optional GitHub personal access token
+    SetGithubToken { token: String },
+    /// Create a timestamped backup zip of a flavor's WTF directory
+    BackupWtf {
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+    },
+}
+
+fn resolve_flavors(engine: &WoWForgeEngine, opt: Option<&str>) -> Result<Vec<Flavor>> {
+    if let Some(s) = opt {
+        let f = Flavor::from_cli_str(s).with_context(|| format!("Unknown flavor: {s}"))?;
+        return Ok(vec![f]);
+    }
+    let detected: Vec<Flavor> = engine.detected_flavors().into_iter().map(|d| d.flavor).collect();
+    if detected.is_empty() {
+        bail!("No World of Warcraft installations found. Add a path in ~/.config/wowforge/config.toml");
+    }
+    Ok(detected)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let mut engine = WoWForgeEngine::load()?;
+
+    match cli.cmd {
+        Cmd::Status { json } => {
+            let detected = engine.detected_flavors();
+            if json {
+                let payload = serde_json::json!({
+                    "wow_roots": engine.config.wow_roots,
+                    "curseforge_key_configured": !engine.config.curseforge_api_key.trim().is_empty(),
+                    "github_token_configured": !engine.config.github_token.trim().is_empty(),
+                    "last_check": engine.state.last_check,
+                    "flavors": detected.iter().map(|d| {
+                        let list = engine.state.flavors.get(&d.flavor).map(|v| v.as_slice()).unwrap_or(&[]);
+                        let updates = list.iter().filter(|a| a.has_update()).count();
+                        serde_json::json!({
+                            "flavor": d.flavor.cli_name(),
+                            "label": d.flavor.label(),
+                            "path": d.addons_dir,
+                            "addons": list.len(),
+                            "updates": updates,
+                        })
+                    }).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "CurseForge API key: {}",
+                    if engine.config.curseforge_api_key.trim().is_empty() {
+                        "not set (using GitHub/WoWI/TukUI + fallback)"
+                    } else {
+                        "configured"
+                    }
+                );
+                for d in detected {
+                    let list = engine.state.flavors.get(&d.flavor).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let updates = list.iter().filter(|a| a.has_update()).count();
+                    let opt_out = list
+                        .iter()
+                        .filter(|a| a.allow_cf_distribution == Some(false))
+                        .count();
+                    println!(
+                        "  {:12} | {:3} addons ({} updates, {} CF opt-out) | {}",
+                        d.flavor.label(),
+                        list.len(),
+                        updates,
+                        opt_out,
+                        d.addons_dir.display()
+                    );
+                }
+            }
+        }
+        Cmd::Scan { flavor } => {
+            for f in resolve_flavors(&engine, flavor.as_deref())? {
+                let list = engine.scan_flavor(f)?;
+                println!("{}: {} addons scanned", f.label(), list.len());
+            }
+        }
+        Cmd::ImportCf => {
+            let n = engine.import_curseforge_instances()?;
+            println!("Imported/merged {n} addon entries from CurseForge App.");
+        }
+        Cmd::Check { flavor } => {
+            for f in resolve_flavors(&engine, flavor.as_deref())? {
+                let count = engine.check_updates(f).await?;
+                println!("=== {} ({count} updates) ===", f.label());
+                if let Some(list) = engine.state.flavors.get(&f) {
+                    for a in list.iter().filter(|a| a.has_update()) {
+                        let u = a.latest_update.as_ref().unwrap();
+                        let mode = if u.download_url.is_some() {
+                            if u.via_fallback {
+                                format!("DIRECT via {}", u.provider.label())
+                            } else {
+                                format!("DIRECT ({})", u.provider.label())
+                            }
+                        } else {
+                            "BROWSER (CF opt-out)".into()
+                        };
+                        println!(
+                            "  {:32} {} -> {}  [{}]",
+                            a.name, a.version, u.latest_version, mode
+                        );
+                    }
+                }
+            }
+        }
+        Cmd::Update { flavor, addon } => {
+            for f in resolve_flavors(&engine, flavor.as_deref())? {
+                engine.check_updates(f).await?;
+                let targets: Vec<String> = engine
+                    .state
+                    .flavors
+                    .get(&f)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|a| {
+                                a.has_update()
+                                    && a.latest_update
+                                        .as_ref()
+                                        .and_then(|u| u.download_url.as_ref())
+                                        .is_some()
+                                    && match &addon {
+                                        Some(q) => {
+                                            a.id.eq_ignore_ascii_case(q)
+                                                || a.name.eq_ignore_ascii_case(q)
+                                                || a.primary_folder.eq_ignore_ascii_case(q)
+                                        }
+                                        None => true,
+                                    }
+                            })
+                            .map(|a| a.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if targets.is_empty() {
+                    println!("{}: no direct updates to install.", f.label());
+                    continue;
+                }
+                for id in targets {
+                    match engine.update_addon(f, &id).await {
+                        Ok(msg) => println!("  [OK] {msg}"),
+                        Err(e) => eprintln!("  [ERR] {id}: {e}"),
+                    }
+                }
+            }
+        }
+        Cmd::Search {
+            query,
+            flavor,
+            source,
+        } => {
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            let src = match source.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("cf" | "curseforge") => Some(ProviderKind::CurseForge),
+                Some("wowi" | "wowinterface") => Some(ProviderKind::WoWInterface),
+                Some("tukui" | "elvui") => Some(ProviderKind::TukUI),
+                _ => None,
+            };
+            let results = engine.search(&query, f, src).await?;
+            if results.is_empty() {
+                println!("No results found.");
+            } else {
+                for r in results.iter().take(25) {
+                    println!(
+                        "{:24} | {:32} | {:14} | {} ({})",
+                        r.external_id, r.name, r.latest_version, r.author, r.provider.label()
+                    );
+                }
+            }
+        }
+        Cmd::Install { target, flavor } => {
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            let path = PathBuf::from(&target);
+            if path.is_file() && target.to_ascii_lowercase().ends_with(".zip") {
+                let msg = engine.install_local_zip(f, &path, None)?;
+                println!("{msg}");
+                return Ok(());
+            }
+            if let Some(repo) = target.strip_prefix("gh:") {
+                let gh = GitHubClient::new(&engine.http, &engine.config.github_token);
+                let item = gh.inspect_repo(repo, f).await?;
+                let msg = engine.install_search_result(f, &item).await?;
+                println!("{msg}");
+            } else if let Some(wid_s) = target.strip_prefix("wowi:") {
+                let wid: u32 = wid_s.parse().context("Invalid WoWI numeric ID")?;
+                let wowi = WowiClient::new(&engine.http);
+                let det = wowi.get_details(wid).await?.context("WoWI addon not found")?;
+                let item = wowforge_core::model::SearchResult {
+                    provider: ProviderKind::WoWInterface,
+                    external_id: format!("wowi:{wid}"),
+                    name: det.title,
+                    author: det.author.unwrap_or_default(),
+                    summary: det.description.unwrap_or_default(),
+                    download_count: 0,
+                    latest_version: det.version.unwrap_or_default(),
+                    website_url: Some(format!("https://www.wowinterface.com/downloads/info{wid}.html")),
+                    curseforge_id: None,
+                    curseforge_slug: None,
+                    github_repo: None,
+                    wowi_id: Some(wid),
+                    tukui_slug: None,
+                    allow_distribution: true,
+                    direct_download_url: det.download_uri,
+                    file_name: det.file_name,
+                    file_id: Some(wid),
+                };
+                let msg = engine.install_search_result(f, &item).await?;
+                println!("{msg}");
+            } else if let Some(slug) = target.strip_prefix("tukui:") {
+                let tukui = TukuiClient::new(&engine.http);
+                let results = tukui.search(slug).await?;
+                let item = results
+                    .into_iter()
+                    .find(|r| r.tukui_slug.as_deref().map(|s| s.eq_ignore_ascii_case(slug)).unwrap_or(false))
+                    .context("TukUI slug not found")?;
+                let msg = engine.install_search_result(f, &item).await?;
+                println!("{msg}");
+            } else if let Some(cf_s) = target.strip_prefix("cf:") {
+                let cf_id: u32 = cf_s.parse().context("Invalid CurseForge numeric ID")?;
+                let cf = CurseForgeClient::new(&engine.http, &engine.config.curseforge_api_key);
+                let mods = cf.get_mods(&[cf_id]).await?;
+                let m = mods.get(&cf_id).context("CurseForge mod not found (is API key set?)")?;
+                let files = cf.get_mod_files(cf_id, f).await?;
+                let best = wowforge_core::providers::curseforge::pick_best_cf_file(
+                    &files,
+                    f,
+                    Default::default(),
+                )
+                .context("No file matching this WoW flavor")?;
+                let allow_dist = m.allow_mod_distribution.unwrap_or(true);
+                let item = wowforge_core::model::SearchResult {
+                    provider: ProviderKind::CurseForge,
+                    external_id: format!("cf:{cf_id}"),
+                    name: m.name.clone(),
+                    author: m
+                        .authors
+                        .as_ref()
+                        .and_then(|a| a.first())
+                        .map(|a| a.name.clone())
+                        .unwrap_or_default(),
+                    summary: m.summary.clone().unwrap_or_default(),
+                    download_count: m.download_count.unwrap_or(0),
+                    latest_version: best.display_name.clone().unwrap_or_else(|| best.file_name.clone()),
+                    website_url: m.links.as_ref().and_then(|l| l.website_url.clone()),
+                    curseforge_id: Some(cf_id),
+                    curseforge_slug: Some(m.slug.clone()),
+                    github_repo: m.links.as_ref().and_then(|l| {
+                        l.source_url
+                            .as_deref()
+                            .and_then(wowforge_core::providers::extract_github_repo)
+                            .or_else(|| {
+                                l.issues_url
+                                    .as_deref()
+                                    .and_then(wowforge_core::providers::extract_github_repo)
+                            })
+                    }),
+                    wowi_id: None,
+                    tukui_slug: None,
+                    allow_distribution: allow_dist,
+                    direct_download_url: if allow_dist { best.download_url.clone() } else { None },
+                    file_name: Some(best.file_name.clone()),
+                    file_id: Some(best.id),
+                };
+                let msg = engine.install_search_result(f, &item).await?;
+                println!("{msg}");
+            } else {
+                bail!("Target must be a .zip file or start with cf:, gh:, wowi:, or tukui:");
+            }
+        }
+        Cmd::Remove { addon, flavor } => {
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            let target_id = engine
+                .state
+                .flavors
+                .get(&f)
+                .and_then(|list| {
+                    list.iter().find(|a| {
+                        a.id.eq_ignore_ascii_case(&addon)
+                            || a.name.eq_ignore_ascii_case(&addon)
+                            || a.primary_folder.eq_ignore_ascii_case(&addon)
+                    })
+                })
+                .map(|a| a.id.clone())
+                .with_context(|| format!("Addon '{addon}' not found in {}", f.label()))?;
+            let msg = engine.remove_addon(f, &target_id)?;
+            println!("{msg}");
+        }
+        Cmd::SetKey { key } => {
+            let cf = CurseForgeClient::new(&engine.http, &key);
+            cf.test_key().await?;
+            engine.config.curseforge_api_key = key.trim().to_string();
+            engine.config.save()?;
+            println!("CurseForge API key verified and saved to {}", wowforge_core::config::Config::config_path().display());
+        }
+        Cmd::SetGithubToken { token } => {
+            engine.config.github_token = token.trim().to_string();
+            engine.config.save()?;
+            println!("GitHub token saved.");
+        }
+        Cmd::BackupWtf { flavor } => {
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            let dest = engine.backup_wtf(f)?;
+            println!("Backed up {} WTF to {}", f.label(), dest.display());
+        }
+    }
+
+    Ok(())
+}

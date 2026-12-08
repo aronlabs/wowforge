@@ -1,0 +1,17 @@
+[package]
+name = "wowforge-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wowforge-tray"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+ksni.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wowforge-core = { path = "../core" }

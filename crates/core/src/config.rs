@@ -1,0 +1,227 @@
+use crate::model::{DetectedFlavor, Flavor, PersistedState};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    /// Base directories that contain `_retail_`, `_forever_`, `_classic_`, etc.
+    #[serde(default)]
+    pub wow_roots: Vec<PathBuf>,
+
+    /// Official CurseForge Core API key from https://console.curseforge.com/
+    #[serde(default)]
+    pub curseforge_api_key: String,
+
+    /// Optional GitHub personal access token (raises rate limit from 60/hr to 5000/hr).
+    #[serde(default)]
+    pub github_token: String,
+
+    /// Automatically resolve CurseForge opt-out addons via GitHub Releases / WoWInterface.
+    #[serde(default = "default_true")]
+    pub enable_fallback_sources: bool,
+
+    /// Background tray update-check interval in minutes.
+    #[serde(default = "default_check_interval")]
+    pub tray_check_interval_mins: u64,
+
+    /// Send desktop notification when tray daemon finds new addon updates.
+    #[serde(default = "default_true")]
+    pub tray_notifications: bool,
+
+    /// Optional custom downloads folder to watch for manually downloaded addon zips.
+    #[serde(default)]
+    pub downloads_dir: Option<PathBuf>,
+
+    /// Whether we already ran the first-time CurseForge App import.
+    #[serde(default)]
+    pub imported_curseforge_once: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_check_interval() -> u64 {
+    60
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            wow_roots: Vec::new(),
+            curseforge_api_key: String::new(),
+            github_token: String::new(),
+            enable_fallback_sources: true,
+            tray_check_interval_mins: 60,
+            tray_notifications: true,
+            downloads_dir: None,
+            imported_curseforge_once: false,
+        }
+    }
+}
+
+impl Config {
+    pub fn config_dir() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("wowforge")
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("config.toml")
+    }
+
+    pub fn state_path() -> PathBuf {
+        Self::config_dir().join("state.json")
+    }
+
+    pub fn effective_downloads_dir(&self) -> PathBuf {
+        self.downloads_dir
+            .clone()
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("Downloads")
+            })
+    }
+
+    pub fn load() -> Result<Self> {
+        let path = Self::config_path();
+        if !path.exists() {
+            let mut cfg = Self::default();
+            cfg.discover_wow_roots();
+            return Ok(cfg);
+        }
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let mut cfg: Self =
+            toml::from_str(&raw).with_context(|| format!("Invalid TOML in {}", path.display()))?;
+        if cfg.wow_roots.is_empty() {
+            cfg.discover_wow_roots();
+        }
+        Ok(cfg)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let dir = Self::config_dir();
+        std::fs::create_dir_all(&dir)?;
+        let path = Self::config_path();
+        let body = toml::to_string_pretty(self)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    pub fn load_state() -> PersistedState {
+        let path = Self::state_path();
+        if !path.exists() {
+            return PersistedState::default();
+        }
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_state(state: &PersistedState) -> Result<()> {
+        let dir = Self::config_dir();
+        std::fs::create_dir_all(&dir)?;
+        let path = Self::state_path();
+        let body = serde_json::to_string_pretty(state)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// Discover common World of Warcraft installation folders on Linux/macOS/Windows.
+    pub fn discover_wow_roots(&mut self) {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+
+        // Standard Linux game mount & home locations
+        candidates.push(PathBuf::from("/mnt/games/World of Warcraft"));
+        candidates.push(PathBuf::from(
+            "/mnt/games/Battle.net/drive_c/Games/World of Warcraft",
+        ));
+        candidates.push(PathBuf::from(
+            "/mnt/games/Battle.net/drive_c/Program Files (x86)/World of Warcraft",
+        ));
+
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join("Games/World of Warcraft"));
+            candidates.push(
+                home.join("Games/battlenet/drive_c/Program Files (x86)/World of Warcraft"),
+            );
+            candidates.push(home.join("Games/battlenet/drive_c/Games/World of Warcraft"));
+            candidates.push(home.join(".wine/drive_c/Program Files (x86)/World of Warcraft"));
+        }
+
+        // Also check CurseForge's existing AddonGameInstance.json if present
+        if let Some(cf_roots) = crate::cf_import::discover_wow_roots_from_curseforge() {
+            candidates.extend(cf_roots);
+        }
+
+        let mut canonical_seen: BTreeSet<PathBuf> = BTreeSet::new();
+        for existing in &self.wow_roots {
+            if let Ok(c) = std::fs::canonicalize(existing) {
+                canonical_seen.insert(c);
+            }
+        }
+
+        for cand in candidates {
+            if !has_any_wow_flavor(&cand) {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+            if canonical_seen.insert(canon.clone()) {
+                self.wow_roots.push(canon);
+            }
+        }
+    }
+
+    /// Return all detected WoW flavor directories across configured roots.
+    pub fn detect_flavors(&self) -> Vec<DetectedFlavor> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for root in &self.wow_roots {
+            for &flavor in Flavor::ALL {
+                let flavor_dir = root.join(flavor.dir_name());
+                let addons_dir = flavor_dir.join("Interface").join("AddOns");
+                if flavor_dir.is_dir() && (addons_dir.is_dir() || flavor_dir.join("WTF").is_dir()) {
+                    let key = (
+                        flavor,
+                        std::fs::canonicalize(&flavor_dir).unwrap_or_else(|_| flavor_dir.clone()),
+                    );
+                    if seen.insert(key) {
+                        out.push(DetectedFlavor {
+                            flavor,
+                            flavor_dir,
+                            addons_dir,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn addons_dir_for(&self, flavor: Flavor) -> Option<PathBuf> {
+        self.detect_flavors()
+            .into_iter()
+            .find(|d| d.flavor == flavor)
+            .map(|d| d.addons_dir)
+    }
+}
+
+pub fn has_any_wow_flavor(root: &Path) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    Flavor::ALL
+        .iter()
+        .any(|f| root.join(f.dir_name()).join("Interface").is_dir())
+}
