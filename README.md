@@ -2,6 +2,8 @@
 
 A fast, lightweight, native Rust World of Warcraft addon manager for **Linux (Wayland & X11)** and **Windows (10/11)** — built as a clean drop-in replacement for heavy Electron addon managers.
 
+> **Early-stage note:** WoWForge is still very early and worked on in my free time — please do not expect constant updates.
+
 - **~6 MB RAM** background tray daemon (`wowforge-tray`) vs. ~800 MB–1.2 GB for Electron managers
 - **0 MB UI RAM** when the window is closed (`wowforge-ui` runs purely on-demand)
 - **Native GPU-accelerated UI** (`eframe` / `egui`) with deeply rounded dark slate cards

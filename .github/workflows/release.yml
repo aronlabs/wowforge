@@ -120,14 +120,32 @@ jobs:
           sha256sum wowforge-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Checkout for changelog
+        uses: actions/checkout@v4
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          python3 -c '
+          import os, re
+          tag = os.environ["TAG"]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          notice = ""
+          for line in text.splitlines():
+              if line.startswith("> "):
+                  notice = line + "\n\n"
+                  break
+          m = re.search(rf"(?ms)^## {re.escape(tag)}\b.*?(?=^---\s*$|^## |\Z)", text)
+          body = notice + (m.group(0).strip() if m else f"Release {tag}")
+          body += "\n\nSee [`CHANGELOG.md`](https://github.com/aronlabs/wowforge/blob/main/CHANGELOG.md) for full details.\n"
+          open("release-notes.md", "w", encoding="utf-8").write(body)
+          '
+          cat release-notes.md
           gh release create "${TAG}" \
             dist/wowforge-*-linux-x86_64.tar.gz \
             dist/wowforge-*-windows-x86_64.zip \
             dist/SHA256SUMS.txt \
             --title "WoWForge ${TAG}" \
-            --generate-notes
+            --notes-file release-notes.md
