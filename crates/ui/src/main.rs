@@ -661,9 +661,12 @@ impl eframe::App for WoWForgeApp {
                                 .color(p.text_primary),
                         );
                         ui.label(
-                            RichText::new("Native Addon Manager")
-                                .size(11.0)
-                                .color(p.text_muted),
+                            RichText::new(format!(
+                                "Addon Manager · v{}",
+                                self_update::CURRENT_VERSION
+                            ))
+                            .size(11.0)
+                            .color(p.text_muted),
                         );
                     });
                 });
