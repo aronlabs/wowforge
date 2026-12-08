@@ -16,6 +16,7 @@ use wowforge_core::model::{
     ReleaseChannel, SearchResult,
 };
 use wowforge_core::providers::curseforge::CurseForgeClient;
+use wowforge_core::self_update::{self, AppReleaseInfo};
 use wowforge_core::WoWForgeEngine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,11 @@ enum BgEvent {
         body: String,
     },
     KeyTested(Result<String, String>),
+    AppUpdateChecked {
+        res: Result<AppReleaseInfo, String>,
+        manual: bool,
+    },
+    AppUpdateInstalled(Result<PathBuf, String>),
     Toast(String, bool),
 }
 
@@ -98,10 +104,12 @@ struct WoWForgeApp {
     #[allow(dead_code)]
     win_autostart: bool,
 
-    // Busy / Toast / Modal
+    // Busy / Toast / Modal / Self-Update
     busy_label: Option<String>,
     toast: Option<(String, bool, std::time::Instant)>,
     changelog_modal: Option<(String, String)>,
+    app_update: Option<AppReleaseInfo>,
+    app_update_dismissed: bool,
 }
 
 impl WoWForgeApp {
@@ -164,10 +172,15 @@ impl WoWForgeApp {
             busy_label: None,
             toast: None,
             changelog_modal: None,
+            app_update: None,
+            app_update_dismissed: false,
         };
 
         if app.state.last_check.is_none() && !app.flavors.is_empty() {
             app.spawn_check_updates(app.active_flavor, cc.egui_ctx.clone());
+        }
+        if app.config.check_app_updates {
+            app.spawn_check_app_update(cc.egui_ctx.clone(), false);
         }
         app
     }
@@ -429,6 +442,49 @@ impl WoWForgeApp {
         });
     }
 
+    fn spawn_check_app_update(&mut self, ctx: egui::Context, manual: bool) {
+        if manual {
+            self.busy_label = Some("Checking GitHub for WoWForge updates…".into());
+        }
+        let token = self.config.github_token.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            let res = self_update::check_app_update(&client, &token)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::AppUpdateChecked { res, manual });
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_install_app_update(&mut self, info: AppReleaseInfo, ctx: egui::Context) {
+        self.busy_label = Some(format!(
+            "Downloading & verifying WoWForge v{}…",
+            info.latest_version
+        ));
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            let ui_bin = if cfg!(target_os = "windows") {
+                "wowforge-ui.exe"
+            } else {
+                "wowforge-ui"
+            };
+            let res = self_update::download_and_install_update(&client, &info, ui_bin)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::AppUpdateInstalled(res));
+            ctx.request_repaint();
+        });
+    }
+
     fn save_config_and_state(&mut self) {
         if let Err(e) = self.config.save() {
             self.set_toast(format!("Failed to save config: {e}"), true);
@@ -498,6 +554,50 @@ impl WoWForgeApp {
                             self.set_toast(msg, false);
                         }
                         Err(e) => self.set_toast(e, true),
+                    }
+                }
+                BgEvent::AppUpdateChecked { res, manual } => {
+                    if manual {
+                        self.busy_label = None;
+                    }
+                    match res {
+                        Ok(info) => {
+                            let newer = info.is_newer;
+                            let ver = info.latest_version.clone();
+                            self.app_update = Some(info);
+                            if newer {
+                                self.app_update_dismissed = false;
+                                if manual {
+                                    self.set_toast(format!("WoWForge v{ver} is available!"), false);
+                                }
+                            } else if manual {
+                                self.set_toast(
+                                    format!("WoWForge v{} is up to date", self_update::CURRENT_VERSION),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.set_toast(format!("App update check failed: {e}"), true);
+                            }
+                        }
+                    }
+                }
+                BgEvent::AppUpdateInstalled(res) => {
+                    self.busy_label = None;
+                    match res {
+                        Ok(exe_path) => {
+                            if let Err(e) = self_update::spawn_relaunched(&exe_path) {
+                                self.set_toast(
+                                    format!("Updated! Please reopen WoWForge manually ({e})"),
+                                    false,
+                                );
+                            } else {
+                                std::process::exit(0);
+                            }
+                        }
+                        Err(e) => self.set_toast(format!("Self-update failed: {e}"), true),
                     }
                 }
                 BgEvent::Toast(msg, is_err) => {
@@ -709,6 +809,90 @@ impl eframe::App for WoWForgeApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.bg_base).inner_margin(Margin::same(18)))
             .show(ctx, |ui| {
+                // Self-update banner whenever a newer WoWForge release exists on GitHub
+                if !self.app_update_dismissed {
+                    if let Some(info) = self.app_update.clone().filter(|i| i.is_newer) {
+                        let busy = self.busy_label.is_some();
+                        egui::Frame::new()
+                            .fill(p.primary_bg)
+                            .stroke(Stroke::new(1.0_f32, p.primary))
+                            .corner_radius(CornerRadius::same(13))
+                            .inner_margin(Margin::symmetric(14, 9))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "WoWForge v{} is available (running v{})",
+                                            info.latest_version, info.current_version
+                                        ))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(p.text_primary),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if tinted_pill_button(
+                                            ui,
+                                            p,
+                                            "Later",
+                                            p.text_secondary,
+                                            p.bg_card,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.app_update_dismissed = true;
+                                        }
+                                        if info.asset_url.is_some() {
+                                            if pill_button(
+                                                ui,
+                                                p,
+                                                "Update & Relaunch",
+                                                true,
+                                                !busy,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.spawn_install_app_update(
+                                                    info.clone(),
+                                                    ctx.clone(),
+                                                );
+                                            }
+                                        } else if tinted_pill_button(
+                                            ui,
+                                            p,
+                                            "Open Release ↗",
+                                            p.primary,
+                                            p.bg_card,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            let _ = open::that(&info.html_url);
+                                        }
+                                        if !info.release_notes.trim().is_empty()
+                                            && tinted_pill_button(
+                                                ui,
+                                                p,
+                                                "Notes",
+                                                p.text_secondary,
+                                                p.bg_card,
+                                                true,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.changelog_modal = Some((
+                                                format!("WoWForge v{} Release Notes", info.latest_version),
+                                                info.release_notes.clone(),
+                                            ));
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(10.0);
+                    }
+                }
+
                 if let Some(ref busy) = self.busy_label {
                     egui::Frame::new()
                         .fill(p.primary_bg)
@@ -2106,6 +2290,75 @@ impl WoWForgeApp {
                         }
                     });
                 });
+
+                ui.add_space(12.0);
+
+                // 4. WoWForge App Self-Updater
+                card_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("WoWForge App Updates")
+                                .size(15.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        pill_badge(
+                            ui,
+                            &format!("v{}", self_update::CURRENT_VERSION),
+                            p.secondary,
+                            p.secondary_bg,
+                        );
+                        if let Some(ref info) = self.app_update {
+                            if info.is_newer {
+                                pill_badge(
+                                    ui,
+                                    &format!("v{} ready", info.latest_version),
+                                    p.warning,
+                                    p.warning_bg,
+                                );
+                            } else {
+                                pill_badge(ui, "Up to date", p.success, p.success_bg);
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        if capsule_toggle(ui, p, &mut self.config.check_app_updates).changed() {
+                            self.save_config_and_state();
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Check GitHub Releases automatically on startup for new WoWForge versions",
+                            )
+                            .size(12.5)
+                            .color(p.text_primary),
+                        );
+                    });
+
+                    ui.add_space(10.0);
+                    let busy = self.busy_label.is_some();
+                    ui.horizontal(|ui| {
+                        if pill_button(ui, p, "Check for App Update", false, !busy).clicked() {
+                            self.spawn_check_app_update(ctx.clone(), true);
+                        }
+                        if let Some(info) = self.app_update.clone().filter(|i| i.is_newer) {
+                            if info.asset_url.is_some()
+                                && pill_button(
+                                    ui,
+                                    p,
+                                    &format!("Update to v{} & Relaunch", info.latest_version),
+                                    true,
+                                    !busy,
+                                )
+                                .clicked()
+                            {
+                                self.spawn_install_app_update(info, ctx.clone());
+                            }
+                        }
+                    });
+                });
             });
     }
 }
@@ -2282,6 +2535,7 @@ fn build_window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    self_update::cleanup_old_binaries();
     let start_tab = std::env::args()
         .skip(1)
         .find_map(|arg| match arg.as_str() {

@@ -4,6 +4,7 @@ pub mod fingerprint;
 pub mod installer;
 pub mod model;
 pub mod providers;
+pub mod self_update;
 pub mod toc;
 
 use anyhow::{bail, Context, Result};

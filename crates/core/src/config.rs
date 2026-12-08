@@ -45,6 +45,10 @@ pub struct Config {
     /// Automatically download and install eligible direct updates during background/scheduled checks.
     #[serde(default)]
     pub auto_update_enabled: bool,
+
+    /// Automatically check GitHub Releases for new WoWForge versions on startup.
+    #[serde(default = "default_true")]
+    pub check_app_updates: bool,
 }
 
 fn default_palette() -> String {
@@ -72,6 +76,7 @@ impl Default for Config {
             imported_curseforge_once: false,
             theme_palette: default_palette(),
             auto_update_enabled: false,
+            check_app_updates: true,
         }
     }
 }

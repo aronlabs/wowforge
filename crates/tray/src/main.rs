@@ -696,6 +696,7 @@ mod platform {
 }
 
 fn main() -> Result<()> {
+    wowforge_core::self_update::cleanup_old_binaries();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

@@ -78,6 +78,12 @@ enum Cmd {
         #[arg(long, default_value = "retail")]
         flavor: String,
     },
+    /// Check for or install a new WoWForge release from GitHub
+    SelfUpdate {
+        /// Only check without downloading/installing
+        #[arg(long)]
+        check: bool,
+    },
     /// Create a timestamped backup zip of a flavor's WTF directory
     BackupWtf {
         #[arg(long, default_value = "retail")]
@@ -99,6 +105,7 @@ fn resolve_flavors(engine: &WoWForgeEngine, opt: Option<&str>) -> Result<Vec<Fla
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    wowforge_core::self_update::cleanup_old_binaries();
     let cli = Cli::parse();
     let mut engine = WoWForgeEngine::load()?;
 
@@ -424,6 +431,41 @@ async fn main() -> Result<()> {
                 name,
                 f.label(),
                 if enable { "ON" } else { "OFF (Manual Only)" }
+            );
+        }
+        Cmd::SelfUpdate { check } => {
+            let info = wowforge_core::self_update::check_app_update(
+                &engine.http,
+                &engine.config.github_token,
+            )
+            .await?;
+            if !info.is_newer {
+                println!(
+                    "WoWForge v{} is already up to date (latest: v{}).",
+                    info.current_version, info.latest_version
+                );
+                return Ok(());
+            }
+            println!(
+                "Update available: v{} -> v{} ({})",
+                info.current_version, info.latest_version, info.html_url
+            );
+            if check {
+                return Ok(());
+            }
+            println!("Downloading, verifying SHA-256, and installing...");
+            let bin = if cfg!(target_os = "windows") {
+                "wowforge-cli.exe"
+            } else {
+                "wowforge-cli"
+            };
+            let installed =
+                wowforge_core::self_update::download_and_install_update(&engine.http, &info, bin)
+                    .await?;
+            println!(
+                "Updated WoWForge to v{} at {}",
+                info.latest_version,
+                installed.display()
             );
         }
         Cmd::BackupWtf { flavor } => {
