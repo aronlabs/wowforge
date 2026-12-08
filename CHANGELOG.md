@@ -2,6 +2,16 @@
 
 > **Early-stage notice:** WoWForge is still very early and built/maintained in my free time — please do not expect constant updates.
 
+## v0.2.6 — 2026-12-08
+
+### Fixed
+- **Downloads cleanup & already-installed detection:**
+  - Added a **Delete `.zip` from Downloads automatically after installing** toggle (enabled by default) so installed archives disappear cleanly from the Downloads list.
+  - Added a 1-click **Delete Zip** button on every Downloads entry.
+  - Archives matching the already-installed filename now show an **Already Installed** badge and stop triggering the sidebar `Downloads` notification count.
+
+---
+
 ## v0.2.5 — 2026-12-08
 
 ### Added
