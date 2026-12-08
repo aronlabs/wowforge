@@ -71,9 +71,47 @@ jobs:
       - name: Check all workspace targets
         run: cargo check --workspace --all-targets
 
+  test-macos:
+    name: Test & Check (macOS arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Check all workspace targets
+        run: cargo check --workspace --all-targets
+
   test-windows:
     name: Test & Check (Windows x86_64)
     runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Check all workspace targets
+        run: cargo check --workspace --all-targets
+
+  test-macos:
+    name: Test & Check (macOS arm64)
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4

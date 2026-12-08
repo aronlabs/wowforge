@@ -22,13 +22,21 @@ cat > "${APP_DIR}/WoWForge.desktop" <<EOF
 [Desktop Entry]
 Name=WoWForge
 Comment=Lightweight native Rust World of Warcraft addon manager
-Exec=${BIN_DIR}/wowforge-ui
+Exec=${BIN_DIR}/wowforge-ui %u
 Icon=wowforge
 Terminal=false
 Type=Application
 Categories=Game;Utility;
 StartupWMClass=WoWForge
+MimeType=x-scheme-handler/curseforge;
 EOF
+
+if command -v xdg-mime >/dev/null 2>&1; then
+  xdg-mime default WoWForge.desktop x-scheme-handler/curseforge || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "${APP_DIR}" || true
+fi
 
 cat > "${SYSTEMD_DIR}/wowforge-tray.service" <<EOF
 [Unit]

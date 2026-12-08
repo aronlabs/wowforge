@@ -33,6 +33,16 @@ if ($UserPath.Split(';') -notcontains $InstallDir) {
     [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
 }
 
+# Register WoWForge to handle curseforge:// browser install links (HKCU, no admin needed)
+$UiExe = Join-Path $InstallDir "wowforge-ui.exe"
+$UriBase = "HKCU:\Software\Classes\curseforge"
+New-Item -Path "$UriBase\DefaultIcon" -Force | Out-Null
+New-Item -Path "$UriBase\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path $UriBase -Name "(Default)" -Value "URL:CurseForge Protocol"
+Set-ItemProperty -Path $UriBase -Name "URL Protocol" -Value ""
+Set-ItemProperty -Path "$UriBase\DefaultIcon" -Name "(Default)" -Value "`"$UiExe`",0"
+Set-ItemProperty -Path "$UriBase\shell\open\command" -Name "(Default)" -Value "`"$UiExe`" `"%1`""
+
 # Register WoWForge Tray on Windows sign-in and launch it now
 $TrayExe = Join-Path $InstallDir "wowforge-tray.exe"
 Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "WoWForgeTray" -Value "`"$TrayExe`""
@@ -40,4 +50,5 @@ Start-Process -FilePath $TrayExe
 
 Write-Host "==> Installed WoWForge to $InstallDir" -ForegroundColor Green
 Write-Host "==> Created Start Menu shortcut: WoWForge" -ForegroundColor Green
+Write-Host "==> Registered curseforge:// browser install link handler" -ForegroundColor Green
 Write-Host "==> Started WoWForge Tray and enabled sign-in autostart" -ForegroundColor Green

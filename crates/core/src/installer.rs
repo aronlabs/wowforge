@@ -438,19 +438,47 @@ pub fn inspect_addon_zip_details(zip_path: &Path) -> Result<(Vec<String>, Vec<Fl
     Ok((folders, flavors.into_iter().collect(), has_toc))
 }
 
+/// Metadata about a saved WTF backup `.zip` in WoWForge's backups folder.
+#[derive(Debug, Clone)]
+pub struct WtfBackupEntry {
+    pub file_name: String,
+    pub path: PathBuf,
+    pub flavor_hint: String,
+    pub size_bytes: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+/// An apparently orphaned SavedVariables `.lua` or `.lua.bak` file under `WTF/`.
+#[derive(Debug, Clone)]
+pub struct OrphanedSavedVar {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub base_name: String,
+    pub size_bytes: u64,
+}
+
+pub fn wtf_backups_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("wowforge/backups")
+}
+
 /// Create a timestamped backup `.zip` of a flavor's `WTF/` directory.
 pub fn backup_wtf_dir(flavor_dir: &Path, flavor_label: &str) -> Result<PathBuf> {
     let wtf_dir = flavor_dir.join("WTF");
     if !wtf_dir.is_dir() {
         bail!("WTF directory not found at {}", wtf_dir.display());
     }
-    let backup_dir = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("wowforge/backups");
+    let backup_dir = wtf_backups_dir();
     std::fs::create_dir_all(&backup_dir)?;
 
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let dest = backup_dir.join(format!("WTF-{}-{}.zip", flavor_label.to_lowercase(), stamp));
+    let safe_label: String = flavor_label
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let dest = backup_dir.join(format!("WTF-{}-{}.zip", safe_label.trim_matches('-'), stamp));
     let file = File::create(&dest)?;
     let mut writer = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
@@ -459,6 +487,325 @@ pub fn backup_wtf_dir(flavor_dir: &Path, flavor_label: &str) -> Result<PathBuf> 
     add_dir_to_zip(&mut writer, &wtf_dir, &wtf_dir, options)?;
     writer.finish()?;
     Ok(dest)
+}
+
+/// List saved `WTF/` backup `.zip` files, newest first.
+pub fn list_wtf_backups() -> Vec<WtfBackupEntry> {
+    let dir = wtf_backups_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.to_ascii_lowercase().ends_with(".zip") || !fname.starts_with("WTF-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let created_at: DateTime<Utc> = meta
+            .modified()
+            .map(DateTime::<Utc>::from)
+            .unwrap_or_else(|_| Utc::now());
+        // Extract flavor hint from `WTF-<flavor>-YYYYMMDD-HHMMSS.zip`
+        let inner = fname
+            .strip_prefix("WTF-")
+            .unwrap_or(fname)
+            .strip_suffix(".zip")
+            .unwrap_or(fname);
+        let flavor_hint = inner
+            .rsplitn(3, '-')
+            .last()
+            .unwrap_or("unknown")
+            .to_string();
+        out.push(WtfBackupEntry {
+            file_name: fname.to_string(),
+            path,
+            flavor_hint,
+            size_bytes: meta.len(),
+            created_at,
+        });
+    }
+    out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    out
+}
+
+/// Restore a `WTF/` backup zip into `flavor_dir`, automatically creating a pre-restore safety
+/// backup of the current `WTF/` directory first. Returns the safety backup path if created.
+pub fn restore_wtf_backup(
+    backup_zip: &Path,
+    flavor_dir: &Path,
+    flavor_label: &str,
+) -> Result<Option<PathBuf>> {
+    if !backup_zip.is_file() {
+        bail!("Backup archive not found: {}", backup_zip.display());
+    }
+    if !flavor_dir.is_dir() {
+        bail!("WoW flavor directory not found: {}", flavor_dir.display());
+    }
+
+    // 1. Validate archive contains WTF entries before touching anything
+    let file = File::open(backup_zip)?;
+    let mut archive = ZipArchive::new(file)?;
+    let mut has_wtf_entries = false;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        if let Some(rel) = safe_rel_path(entry.name()) {
+            if let Some(Component::Normal(first)) = rel.components().next() {
+                if first.to_string_lossy().eq_ignore_ascii_case("WTF") {
+                    has_wtf_entries = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !has_wtf_entries {
+        bail!("Archive does not look like a WoWForge WTF backup (missing WTF/ prefix)");
+    }
+
+    // 2. Stage extraction into a temp dir next to WTF/
+    let stage_dir = flavor_dir.join(format!(
+        ".wowforge-wtf-restore-{}",
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&stage_dir)?;
+
+    let extract_res = (|| -> Result<PathBuf> {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let Some(rel) = safe_rel_path(entry.name()) else {
+                continue;
+            };
+            let first = rel.components().next().and_then(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+                _ => None,
+            });
+            if !matches!(first.as_deref(), Some(f) if f.eq_ignore_ascii_case("WTF")) {
+                continue;
+            }
+            let out_path = stage_dir.join(&rel);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out = File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out)?;
+            }
+        }
+        let staged_wtf = stage_dir.join("WTF");
+        if !staged_wtf.is_dir() {
+            bail!("Backup archive did not extract a WTF/ folder");
+        }
+        Ok(staged_wtf)
+    })();
+
+    let staged_wtf = match extract_res {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(e);
+        }
+    };
+
+    // 3. Create automatic pre-restore safety backup of current WTF/
+    let wtf_dir = flavor_dir.join("WTF");
+    let safety_backup = if wtf_dir.is_dir() {
+        Some(backup_wtf_dir(flavor_dir, &format!("{flavor_label}-pre-restore"))?)
+    } else {
+        None
+    };
+
+    // 4. Swap staged WTF into place
+    if wtf_dir.exists() {
+        retry_fs(|| std::fs::remove_dir_all(&wtf_dir))
+            .with_context(|| format!("Failed to replace {}", wtf_dir.display()))?;
+    }
+    retry_fs(|| std::fs::rename(&staged_wtf, &wtf_dir))
+        .with_context(|| format!("Failed to move restored WTF into {}", wtf_dir.display()))?;
+    let _ = std::fs::remove_dir_all(&stage_dir);
+
+    Ok(safety_backup)
+}
+
+/// Delete a saved WTF backup `.zip` (restricted strictly to WoWForge's backups directory).
+pub fn delete_wtf_backup(path: &Path) -> Result<()> {
+    let backups_dir = std::fs::canonicalize(wtf_backups_dir())
+        .unwrap_or_else(|_| wtf_backups_dir());
+    let target = std::fs::canonicalize(path)
+        .with_context(|| format!("Backup file not found: {}", path.display()))?;
+    if !target.starts_with(&backups_dir) || !target.is_file() {
+        bail!("Refusing to delete file outside WoWForge backups directory");
+    }
+    std::fs::remove_file(&target)?;
+    Ok(())
+}
+
+/// Conservatively scan `WTF/Account/**/SavedVariables/*.lua(.bak)` for files that do not match
+/// any installed addon folder name, `.toc` `## SavedVariables` declaration, or `Blizzard_*` file.
+pub fn scan_orphaned_saved_variables(
+    flavor_dir: &Path,
+    addons_dir: &Path,
+    installed_addons: &[InstalledAddon],
+) -> Vec<OrphanedSavedVar> {
+    let wtf_account = flavor_dir.join("WTF").join("Account");
+    if !wtf_account.is_dir() {
+        return Vec::new();
+    }
+
+    // Build known active lowercase names from:
+    // 1) All installed folders on disk & their .toc `SavedVariables` / `SavedVariablesPerCharacter`
+    // 2) All tracked `installed_addons` folder names
+    let mut known_exact: BTreeSet<String> = BTreeSet::new();
+    let mut known_folders: Vec<String> = Vec::new();
+
+    for addon in installed_addons {
+        for f in &addon.folders {
+            let lc = f.to_ascii_lowercase();
+            known_exact.insert(lc.clone());
+            known_folders.push(lc);
+        }
+    }
+
+    let disk_tocs = crate::toc::scan_addons_dir(addons_dir);
+    for (folder, meta) in &disk_tocs {
+        let flc = folder.to_ascii_lowercase();
+        known_exact.insert(flc.clone());
+        known_folders.push(flc);
+        for sv in &meta.saved_variables {
+            known_exact.insert(sv.to_ascii_lowercase());
+        }
+    }
+
+    let is_known_active = |base: &str| -> bool {
+        let lc = base.to_ascii_lowercase();
+        if lc.starts_with("blizzard_") || lc == "blizzard" {
+            return true;
+        }
+        if known_exact.contains(&lc) {
+            return true;
+        }
+        // Conservative suffix check (e.g., `FooDB`, `Foo_SavedVariables`, `FooSettings`)
+        for folder in &known_folders {
+            if folder.len() >= 3
+                && (lc.starts_with(&format!("{folder}_"))
+                    || lc.starts_with(&format!("{folder}-"))
+                    || lc == format!("{folder}db")
+                    || lc == format!("{folder}saved")
+                    || lc == format!("{folder}settings")
+                    || lc == format!("{folder}config"))
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut out = Vec::new();
+    collect_orphaned_sv(&wtf_account, &wtf_account, &is_known_active, &mut out);
+    out.sort_by(|a, b| {
+        a.base_name
+            .to_ascii_lowercase()
+            .cmp(&b.base_name.to_ascii_lowercase())
+            .then(a.rel_path.cmp(&b.rel_path))
+    });
+    out
+}
+
+fn collect_orphaned_sv<F>(
+    root: &Path,
+    dir: &Path,
+    is_known_active: &F,
+    out: &mut Vec<OrphanedSavedVar>,
+) where
+    F: Fn(&str) -> bool,
+{
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let in_sv_dir = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("SavedVariables"))
+        .unwrap_or(false);
+
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_orphaned_sv(root, &path, is_known_active, out);
+        } else if in_sv_dir && path.is_file() {
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_ascii_lowercase();
+            let base = if let Some(b) = lower.strip_suffix(".lua.bak") {
+                &fname[..b.len()]
+            } else if let Some(b) = lower.strip_suffix(".lua") {
+                &fname[..b.len()]
+            } else {
+                continue;
+            };
+            if is_known_active(base) {
+                continue;
+            }
+            let base_name = base.to_string();
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let rel_path = path
+                .strip_prefix(root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| fname.to_string());
+            out.push(OrphanedSavedVar {
+                path,
+                rel_path,
+                base_name,
+                size_bytes,
+            });
+        }
+    }
+}
+
+/// Safely delete selected orphaned SavedVariables files after creating a full `WTF/` backup zip.
+pub fn clean_orphaned_saved_variables(
+    flavor_dir: &Path,
+    flavor_label: &str,
+    targets: &[PathBuf],
+) -> Result<(usize, PathBuf)> {
+    if targets.is_empty() {
+        bail!("No orphaned SavedVariables files selected");
+    }
+    let wtf_root = std::fs::canonicalize(flavor_dir.join("WTF"))
+        .with_context(|| format!("WTF directory not found in {}", flavor_dir.display()))?;
+    let safety_backup = backup_wtf_dir(flavor_dir, &format!("{flavor_label}-pre-clean"))?;
+
+    let mut removed = 0usize;
+    for target in targets {
+        let Ok(canon) = std::fs::canonicalize(target) else {
+            continue;
+        };
+        if !canon.starts_with(&wtf_root) || !canon.is_file() {
+            continue;
+        }
+        let lower = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !(lower.ends_with(".lua") || lower.ends_with(".lua.bak")) {
+            continue;
+        }
+        if std::fs::remove_file(&canon).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok((removed, safety_backup))
 }
 
 fn add_dir_to_zip(

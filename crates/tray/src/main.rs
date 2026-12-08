@@ -39,11 +39,18 @@ pub(crate) fn launch_ui() {
 }
 
 pub(crate) fn send_notification(title: &str, body: &str) {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let _ = Command::new("notify-send")
             .args(["-a", "WoWForge", "-i", "applications-games", title, body])
             .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let safe_title = title.replace('"', "\\\"");
+        let safe_body = body.replace('"', "\\\"");
+        let script = format!("display notification \"{safe_body}\" with title \"{safe_title}\"");
+        let _ = Command::new("osascript").args(["-e", &script]).spawn();
     }
     #[cfg(windows)]
     {
@@ -322,7 +329,7 @@ pub(crate) async fn run_update_all(snap: &Arc<RwLock<TraySnapshot>>) {
     run_check(snap, false).await;
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod platform {
     use super::*;
     use ksni::menu::*;
@@ -691,6 +698,38 @@ mod platform {
         }
 
         drop(tray);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+
+    pub fn run() -> Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let snap = Arc::new(RwLock::new(TraySnapshot {
+            status_line: "Ready".into(),
+            ..Default::default()
+        }));
+        seed_snapshot(&snap);
+
+        rt.block_on(async {
+            // Initial check shortly after startup
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            run_check(&snap, true).await;
+
+            loop {
+                let mins = WoWForgeEngine::load()
+                    .map(|e| e.config.tray_check_interval_mins)
+                    .unwrap_or(60)
+                    .max(5);
+                tokio::time::sleep(std::time::Duration::from_secs(mins * 60)).await;
+                run_check(&snap, true).await;
+            }
+        });
         Ok(())
     }
 }

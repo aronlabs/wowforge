@@ -1,6 +1,6 @@
 # WoWForge
 
-A fast, lightweight, native Rust World of Warcraft addon manager for **Linux (Wayland & X11)** and **Windows (10/11)** — built as a clean drop-in replacement for heavy Electron addon managers.
+A fast, lightweight, native Rust World of Warcraft addon manager for **Linux (Wayland & X11)**, **Windows (10/11)**, and **macOS (Apple Silicon)** — built as a clean drop-in replacement for heavy Electron addon managers.
 
 > **Early-stage note:** WoWForge is still very early and worked on in my free time — please do not expect constant updates.
 
@@ -12,9 +12,13 @@ A fast, lightweight, native Rust World of Warcraft addon manager for **Linux (Wa
   - **CurseForge Core API v1** (using your own free API key from [console.curseforge.com](https://console.curseforge.com/))
   - **Automatic GitHub Releases & WoWInterface fallback** for addons that opt out of 3rd-party CurseForge API downloads (`allowModDistribution: false`)
   - **TukUI / ElvUI** open catalog
-  - **1-click Browser Download + `~/Downloads` auto-detector & drag-and-drop `.zip` installer** for CurseForge-exclusive opt-out addons
-- **Safe atomic installs & optional auto-updates:** Replaces only the addon's tracked folders — never touches `WTF/` or `SavedVariables/`, with built-in 1-click `WTF/` zip backup, optional global auto-updates (in Settings or the system tray), and per-addon **Auto-Update** exclusions (`Manual Only`).
-- **Built-in self-updater:** Automatically checks GitHub Releases on startup, verifies `SHA256SUMS.txt`, swaps all 3 binaries safely (Linux & Windows), restarts the tray, and relaunches WoWForge in 1 click (or via `wowforge-cli self-update`).
+  - **1-click `curseforge://` browser install links:** Clicking *Install* on `curseforge.com` opens directly in WoWForge (with single-instance handoff and target flavor selection).
+  - **Paste direct URLs in Browse:** Paste `github.com/owner/repo`, `wowinterface.com/downloads/...`, `curseforge.com/wow/addons/...`, `curseforge://...`, or direct `.zip` links to install.
+  - **1-click Browser Download + `~/Downloads` auto-detector & drag-and-drop `.zip` installer** for CurseForge-exclusive opt-out addons.
+- **Sync & Share addon lists:** Export any flavor's addon list as a compact `WF1:...` clipboard share code or JSON file and batch-import missing addons on another PC.
+- **Check All / Update All flavors + sorting:** Refresh or update every installed WoW flavor in one click and sort `My Addons` by Updates First, Name, Recently Updated, or Source.
+- **Safe atomic installs, version rollback & WTF manager:** Replaces only the addon's tracked folders — never touches `WTF/` or `SavedVariables/`. Includes per-addon **Version History & Rollback**, 1-click `WTF/` backup & restore (with automatic pre-restore safety backup), and conservative orphaned `SavedVariables` scanning/cleanup.
+- **Built-in self-updater:** Automatically checks GitHub Releases on startup, verifies `SHA256SUMS.txt`, swaps all 3 binaries safely (Linux, Windows & macOS), restarts the tray, and relaunches WoWForge in 1 click (or via `wowforge-cli self-update`).
 - **One-click CurseForge migration:** Automatically reads CurseForge's `AddonGameInstance.json` (read-only) on first launch so all existing addons are tracked immediately.
 
 ## Screenshots
@@ -51,6 +55,11 @@ cd wowforge
 
 The Linux installer builds release binaries, installs them to `~/.local/bin`, installs the desktop launcher (`WoWForge.desktop`), and installs the optional `wowforge-tray.service` user systemd unit. Prebuilt Linux binaries are also attached to every [GitHub Release](https://github.com/aronlabs/wowforge/releases).
 
+### macOS (Apple Silicon)
+
+1. Download `wowforge-vX.Y.Z-macos-arm64.tar.gz` from [GitHub Releases](https://github.com/aronlabs/wowforge/releases).
+2. Extract and run `wowforge-ui` (WoWForge automatically discovers `/Applications/World of Warcraft`).
+
 ### Setting up CurseForge API access (optional, recommended)
 
 1. Generate a free personal API key at [console.curseforge.com](https://console.curseforge.com/).
@@ -70,7 +79,11 @@ wowforge-cli check
 wowforge-cli update --flavor retail
 wowforge-cli search "BigWigs" --flavor retail
 wowforge-cli install gh:moody/dejunk --flavor forever
+wowforge-cli export --flavor forever --code
+wowforge-cli import "WF1:..." --flavor forever
+wowforge-cli register-uri
 wowforge-cli backup-wtf --flavor retail
+wowforge-cli clean-saved-vars --flavor retail
 ```
 
 ## License

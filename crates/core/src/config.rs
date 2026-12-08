@@ -195,7 +195,18 @@ impl Config {
             }
         }
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            candidates.push(PathBuf::from("/Applications/World of Warcraft"));
+            candidates.push(PathBuf::from("/Users/Shared/World of Warcraft"));
+            candidates.push(PathBuf::from("/Users/Shared/Battle.net/World of Warcraft"));
+            if let Some(home) = dirs::home_dir() {
+                candidates.push(home.join("Applications/World of Warcraft"));
+                candidates.push(home.join("Games/World of Warcraft"));
+            }
+        }
+
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             // Standard Linux game mount & home locations
             candidates.push(PathBuf::from("/mnt/games/World of Warcraft"));
@@ -272,6 +283,13 @@ impl Config {
             .into_iter()
             .find(|d| d.flavor == flavor)
             .map(|d| d.addons_dir)
+    }
+
+    pub fn flavor_dir_for(&self, flavor: Flavor) -> Option<PathBuf> {
+        self.detect_flavors()
+            .into_iter()
+            .find(|d| d.flavor == flavor)
+            .map(|d| d.flavor_dir)
     }
 }
 

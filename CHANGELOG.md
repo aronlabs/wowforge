@@ -2,6 +2,22 @@
 
 > **Early-stage notice:** WoWForge is still very early and built/maintained in my free time — please do not expect constant updates.
 
+## v0.3.0 — 2026-12-08
+
+### Added
+- **CurseForge `curseforge://` browser install handler:**
+  - Clicking **Install** on `curseforge.com` now opens directly in WoWForge (with single-instance handoff to an already-open window), resolves `addonId` + exact `fileId` (with automatic GitHub fallback for opt-out addons), detects matching WoW flavors, and lets you confirm the target flavor in one click.
+  - One-click **Register / Unregister `curseforge://` Handler** in **Settings**, automatic registration in `install.sh` (Linux XDG MIME) and `install-windows.ps1` (Windows `HKCU\Software\Classes\curseforge`, no admin prompt required), plus `wowforge-cli register-uri`.
+- **Paste direct URLs in Browse:** Paste `github.com/owner/repo`, `wowinterface.com/downloads/info...`, `curseforge.com/wow/addons/...`, `tukui.org/...`, `curseforge://install?...`, or a direct `.zip` link into **Browse & Install** (or `wowforge-cli install <url>`).
+- **Export / Import Addon Lists (Sync & Share):** Copy a compact `WF1:...` clipboard share code or export JSON in **Settings** (or via `wowforge-cli export` / `import`) to sync your addon list across PCs or share it with friends — batch-installs missing addons and preserves channel & auto-update settings.
+- **Check All / Update All Flavors:** Refresh or update every installed WoW flavor in one click from the **My Addons** header.
+- **Addon Sorting + WTF Backup Manager & Orphaned SavedVariables Cleanup:**
+  - Sort **My Addons** by `Updates First`, `Name A-Z`, `Recently Updated`, or `Source`.
+  - List, restore (with 2-step confirmation and automatic pre-restore safety backup), and delete saved `WTF/` backups in **Settings**, plus scan and safely clean orphaned `SavedVariables` `.lua` files (always creates a full `WTF/` backup first). Also available via `wowforge-cli restore-wtf` and `wowforge-cli clean-saved-vars`.
+- **macOS (Apple Silicon) support & release builds:** Added `/Applications/World of Warcraft` auto-discovery, macOS target gating for `wowforge-ui` and `wowforge-tray`, macOS self-updater asset matching, and prebuilt `wowforge-v0.3.0-macos-arm64.tar.gz` release archives in GitHub Actions.
+
+---
+
 ## v0.2.6 — 2026-12-08
 
 ### Fixed

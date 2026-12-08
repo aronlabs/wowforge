@@ -103,6 +103,10 @@ pub async fn check_app_update(
 
     let expected_suffix = if cfg!(target_os = "windows") {
         "-windows-x86_64.zip"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "-macos-arm64.tar.gz"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "-macos-x86_64.tar.gz"
     } else {
         "-linux-x86_64.tar.gz"
     };
@@ -297,18 +301,21 @@ fn install_staged_binaries(stage_dir: &Path, install_dir: &Path) -> Result<()> {
             replaced_any = true;
         }
         if !replaced_any {
-            bail!("Release archive did not contain any Linux wowforge binaries");
+            bail!("Release archive did not contain any wowforge binaries");
         }
-        // Restart user systemd tray service if currently active
-        let tray_active = Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", "wowforge-tray.service"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if tray_active {
-            let _ = Command::new("systemctl")
-                .args(["--user", "restart", "wowforge-tray.service"])
-                .status();
+        // Restart user systemd tray service if currently active (Linux only)
+        #[cfg(target_os = "linux")]
+        {
+            let tray_active = Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", "wowforge-tray.service"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if tray_active {
+                let _ = Command::new("systemctl")
+                    .args(["--user", "restart", "wowforge-tray.service"])
+                    .status();
+            }
         }
         Ok(())
     }

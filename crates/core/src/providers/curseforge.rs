@@ -188,6 +188,113 @@ impl<'a> CurseForgeClient<'a> {
         Ok(env.data)
     }
 
+    /// Fetch one specific file record by `(mod_id, file_id)` (used for `curseforge://install?addonId=...&fileId=...`).
+    pub async fn get_mod_file(&self, mod_id: u32, file_id: u32) -> Result<CfFile> {
+        if !self.is_configured() {
+            bail!("CurseForge API key is not configured");
+        }
+        let url = format!("{CF_BASE}/mods/{mod_id}/files/{file_id}");
+        let resp = self
+            .client
+            .get(&url)
+            .header("x-api-key", self.api_key.trim())
+            .header("Accept", "application/json")
+            .header("User-Agent", format!("wowforge/{}", crate::self_update::CURRENT_VERSION))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!(
+                "CurseForge /v1/mods/{mod_id}/files/{file_id} failed (HTTP {})",
+                resp.status()
+            );
+        }
+        let env: CfEnvelope<CfFile> = resp.json().await?;
+        Ok(env.data)
+    }
+
+    /// Look up a single CurseForge WoW addon by exact URL slug (`GET /v1/mods/search?gameId=1&slug=...`).
+    pub async fn search_by_slug(&self, slug: &str, flavor: Flavor) -> Result<Option<SearchResult>> {
+        if !self.is_configured() {
+            return Ok(None);
+        }
+        let resp = self
+            .client
+            .get(format!("{CF_BASE}/mods/search"))
+            .header("x-api-key", self.api_key.trim())
+            .header("Accept", "application/json")
+            .header("User-Agent", format!("wowforge/{}", crate::self_update::CURRENT_VERSION))
+            .query(&[
+                ("gameId", WOW_GAME_ID.to_string()),
+                ("classId", WOW_ADDONS_CLASS_ID.to_string()),
+                ("slug", slug.trim().to_ascii_lowercase()),
+            ])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("CurseForge slug search failed (HTTP {})", resp.status());
+        }
+        let env: CfEnvelope<Vec<CfMod>> = resp.json().await?;
+        let Some(m) = env.data.into_iter().next() else {
+            return Ok(None);
+        };
+        let files = self.get_mod_files(m.id, flavor).await.unwrap_or_default();
+        let best_file = pick_best_cf_file(&files, flavor, ReleaseChannel::Stable).or_else(|| {
+            pick_best_cf_file(
+                m.latest_files.as_deref().unwrap_or(&[]),
+                flavor,
+                ReleaseChannel::Stable,
+            )
+        });
+        let allow_dist = m.allow_mod_distribution.unwrap_or(true);
+        let download_url = if allow_dist {
+            best_file.as_ref().and_then(|f| f.download_url.clone())
+        } else {
+            None
+        };
+        let author = m
+            .authors
+            .as_ref()
+            .and_then(|a| a.first())
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+        let github_repo = m
+            .links
+            .as_ref()
+            .and_then(|l| {
+                l.source_url
+                    .as_deref()
+                    .and_then(crate::providers::extract_github_repo)
+                    .or_else(|| {
+                        l.issues_url
+                            .as_deref()
+                            .and_then(crate::providers::extract_github_repo)
+                    })
+            })
+            .or_else(|| crate::providers::known_github_fallback(m.id).map(|s| s.to_string()));
+        Ok(Some(SearchResult {
+            provider: ProviderKind::CurseForge,
+            external_id: format!("cf:{}", m.id),
+            name: m.name,
+            author,
+            summary: m.summary.unwrap_or_default(),
+            download_count: m.download_count.unwrap_or(0),
+            latest_version: best_file
+                .as_ref()
+                .map(|f| f.display_name.clone().unwrap_or_else(|| f.file_name.clone()))
+                .unwrap_or_else(|| "—".into()),
+            website_url: m.links.and_then(|l| l.website_url),
+            curseforge_id: Some(m.id),
+            curseforge_slug: Some(m.slug),
+            github_repo,
+            wowi_id: None,
+            tukui_slug: None,
+            allow_distribution: allow_dist,
+            direct_download_url: download_url,
+            file_name: best_file.as_ref().map(|f| f.file_name.clone()),
+            file_id: best_file.as_ref().map(|f| f.id),
+        }))
+    }
+
     /// Fetch version history (up to 25 recent releases) for a mod on `flavor`.
     pub async fn list_versions(
         &self,

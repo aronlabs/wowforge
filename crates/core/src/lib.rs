@@ -3,9 +3,11 @@ pub mod config;
 pub mod fingerprint;
 pub mod installer;
 pub mod model;
+pub mod profile_sync;
 pub mod providers;
 pub mod self_update;
 pub mod toc;
+pub mod uri_handler;
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
@@ -469,6 +471,55 @@ impl WoWForgeEngine {
         Ok(updates_found)
     }
 
+    /// Check for updates across ALL detected WoW flavors in sequence.
+    /// Returns `(flavor, updates_found)` per detected flavor.
+    pub async fn check_all_flavors(&mut self) -> Result<Vec<(Flavor, usize)>> {
+        let detected = self.detected_flavors();
+        let mut results = Vec::with_capacity(detected.len());
+        for d in detected {
+            let n = self.check_updates(d.flavor).await.unwrap_or(0);
+            results.push((d.flavor, n));
+        }
+        Ok(results)
+    }
+
+    /// Install all available direct updates across ALL detected WoW flavors.
+    /// Returns `(updated_count, failed_count)`.
+    pub async fn update_all_flavors(&mut self) -> Result<(usize, usize)> {
+        let detected = self.detected_flavors();
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for d in detected {
+            let ids: Vec<String> = self
+                .state
+                .flavors
+                .get(&d.flavor)
+                .map(|list| {
+                    list.iter()
+                        .filter(|a| {
+                            a.has_update()
+                                && a.latest_update
+                                    .as_ref()
+                                    .and_then(|u| u.download_url.as_ref())
+                                    .is_some()
+                        })
+                        .map(|a| a.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for id in ids {
+                match self.update_addon(d.flavor, &id).await {
+                    Ok(_) => ok_count += 1,
+                    Err(e) => {
+                        tracing::warn!("Update failed for {id} ({}): {e}", d.flavor.label());
+                        err_count += 1;
+                    }
+                }
+            }
+        }
+        Ok((ok_count, err_count))
+    }
+
     /// Install all eligible direct updates in `flavor`, skipping ignored addons and
     /// any addon with `auto_update_disabled = true`. Returns updated addon names.
     pub async fn auto_update_eligible(&mut self, flavor: Flavor) -> Result<Vec<String>> {
@@ -735,7 +786,120 @@ impl WoWForgeEngine {
     ) -> Result<Vec<SearchResult>> {
         let q = query.trim();
 
-        // Direct CurseForge mod ID lookup (`cf:2382` or pure numeric `2382`) — works even when `/v1/mods/search` is restricted
+        // 1. Direct `curseforge://install?addonId=...&fileId=...` URI
+        if let Some(cf_uri) = uri_handler::parse_curseforge_uri(q) {
+            let resolved = self.resolve_curseforge_uri(&cf_uri, flavor).await?;
+            return Ok(vec![resolved.item]);
+        }
+
+        // 2. Direct WoWInterface URL (`wowinterface.com/downloads/info12345-...`, `fileinfo.php?id=12345`, `wowi:12345`)
+        if let Some(wid) = parse_wowi_url_or_id(q) {
+            let wowi = WowiClient::new(&self.http);
+            if let Some(det) = wowi.get_details(wid).await? {
+                return Ok(vec![SearchResult {
+                    provider: ProviderKind::WoWInterface,
+                    external_id: format!("wowi:{wid}"),
+                    name: det.title,
+                    author: det.author.unwrap_or_default(),
+                    summary: det.description.unwrap_or_default(),
+                    download_count: 0,
+                    latest_version: det.version.unwrap_or_else(|| "Latest".into()),
+                    website_url: Some(format!(
+                        "https://www.wowinterface.com/downloads/info{wid}.html"
+                    )),
+                    curseforge_id: None,
+                    curseforge_slug: None,
+                    github_repo: None,
+                    wowi_id: Some(wid),
+                    tukui_slug: None,
+                    allow_distribution: true,
+                    direct_download_url: det.download_uri,
+                    file_name: det.file_name,
+                    file_id: Some(wid),
+                }]);
+            }
+            bail!("WoWInterface addon #{wid} was not found.");
+        }
+
+        // 3. Direct GitHub `owner/repo` or `https://github.com/owner/repo/...` URL
+        if let Some(repo) = parse_direct_github_input(q) {
+            let gh = GitHubClient::new(&self.http, &self.config.github_token);
+            return Ok(vec![gh.inspect_repo(&repo, flavor).await?]);
+        }
+
+        // 4. Direct CurseForge web URL (`https://www.curseforge.com/wow/addons/<slug>...`)
+        if let Some(slug) = parse_curseforge_web_slug(q) {
+            let cf = CurseForgeClient::new(&self.http, &self.config.curseforge_api_key);
+            if cf.is_configured() {
+                if let Ok(Some(item)) = cf.search_by_slug(&slug, flavor).await {
+                    return Ok(vec![item]);
+                }
+            }
+            // Fall back to searching WoWI/TukUI using the slug words if CF slug search returned 403
+            let fallback_query = slug.replace('-', " ");
+            let mut results = Vec::new();
+            let wowi = WowiClient::new(&self.http);
+            let tukui = TukuiClient::new(&self.http);
+            if let Ok(w_res) = wowi.search(&fallback_query, 10).await {
+                results.extend(w_res);
+            }
+            if let Ok(t_res) = tukui.search(&fallback_query).await {
+                results.extend(t_res);
+            }
+            if !results.is_empty() {
+                return Ok(results);
+            }
+            bail!(
+                "CurseForge restricts URL slug lookup on personal API keys. Click the Install button on CurseForge (opens in WoWForge) or paste cf:<ProjectID> from the addon's About Project sidebar."
+            );
+        }
+
+        // 5. Direct TukUI URL (`https://www.tukui.org/...` or `tukui:<slug>`)
+        if let Some(slug) = parse_tukui_url_or_slug(q) {
+            let tukui = TukuiClient::new(&self.http);
+            let res = tukui.search(&slug).await?;
+            if !res.is_empty() {
+                return Ok(res);
+            }
+        }
+
+        // 6. Direct `.zip` download URL (`https://.../MyAddon.zip`)
+        if is_direct_zip_url(q) {
+            let raw_name = q
+                .split('?')
+                .next()
+                .unwrap_or(q)
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("addon.zip")
+                .to_string();
+            let display_name = raw_name
+                .trim_end_matches(".zip")
+                .trim_end_matches(".ZIP")
+                .to_string();
+            return Ok(vec![SearchResult {
+                provider: ProviderKind::Local,
+                external_id: format!("url:{raw_name}"),
+                name: display_name,
+                author: "Direct URL".into(),
+                summary: format!("Direct archive download: {q}"),
+                download_count: 0,
+                latest_version: "Direct .zip".into(),
+                website_url: Some(q.to_string()),
+                curseforge_id: None,
+                curseforge_slug: None,
+                github_repo: None,
+                wowi_id: None,
+                tukui_slug: None,
+                allow_distribution: true,
+                direct_download_url: Some(q.to_string()),
+                file_name: Some(raw_name),
+                file_id: None,
+            }]);
+        }
+
+        // 7. Direct CurseForge mod ID lookup (`cf:2382` or pure numeric `2382`) — works even when `/v1/mods/search` is restricted
         if let Some(cf_id) = q
             .strip_prefix("cf:")
             .unwrap_or(q)
@@ -803,12 +967,6 @@ impl WoWForgeEngine {
                     }
                 }
             }
-        }
-
-        // Direct GitHub `owner/repo` or `https://github.com/owner/repo` lookup
-        if let Some(repo) = parse_direct_github_input(q) {
-            let gh = GitHubClient::new(&self.http, &self.config.github_token);
-            return Ok(vec![gh.inspect_repo(&repo, flavor).await?]);
         }
 
         let mut results = Vec::new();
@@ -975,17 +1133,571 @@ impl WoWForgeEngine {
             .with_context(|| format!("No WoW {} directory found", flavor.label()))?;
         installer::backup_wtf_dir(&detected.flavor_dir, flavor.cli_name())
     }
+
+    /// Restore a saved WTF backup zip into `flavor` (creating a pre-restore safety backup first).
+    pub fn restore_wtf(&self, flavor: Flavor, backup_zip: &Path) -> Result<Option<PathBuf>> {
+        let detected = self
+            .detected_flavors()
+            .into_iter()
+            .find(|d| d.flavor == flavor)
+            .with_context(|| format!("No WoW {} directory found", flavor.label()))?;
+        installer::restore_wtf_backup(backup_zip, &detected.flavor_dir, flavor.cli_name())
+    }
+
+    /// Scan `flavor`'s `WTF/Account/**/SavedVariables` for files not tied to any installed addon.
+    pub fn scan_orphaned_saved_variables(&self, flavor: Flavor) -> Vec<installer::OrphanedSavedVar> {
+        let Some(detected) = self.detected_flavors().into_iter().find(|d| d.flavor == flavor) else {
+            return Vec::new();
+        };
+        let addons = self
+            .state
+            .flavors
+            .get(&flavor)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        installer::scan_orphaned_saved_variables(&detected.flavor_dir, &detected.addons_dir, addons)
+    }
+
+    /// Safely remove selected orphaned SavedVariables files after creating a full `WTF/` backup.
+    pub fn clean_orphaned_saved_variables(
+        &self,
+        flavor: Flavor,
+        targets: &[PathBuf],
+    ) -> Result<(usize, PathBuf)> {
+        let detected = self
+            .detected_flavors()
+            .into_iter()
+            .find(|d| d.flavor == flavor)
+            .with_context(|| format!("No WoW {} directory found", flavor.label()))?;
+        installer::clean_orphaned_saved_variables(&detected.flavor_dir, flavor.cli_name(), targets)
+    }
+
+    /// Export a flavor's installed addon list as a portable profile struct.
+    pub fn export_flavor_profile(&self, flavor: Flavor) -> profile_sync::AddonProfileExport {
+        let addons = self
+            .state
+            .flavors
+            .get(&flavor)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        profile_sync::build_profile_export(flavor, addons)
+    }
+
+    /// Import a portable addon profile into `target_flavor`, installing all missing addons
+    /// and applying saved channel / auto-update / ignore preferences.
+    pub async fn import_flavor_profile(
+        &mut self,
+        target_flavor: Flavor,
+        profile: &profile_sync::AddonProfileExport,
+    ) -> Result<profile_sync::ProfileImportReport> {
+        self.scan_flavor(target_flavor)?;
+        let mut report = profile_sync::ProfileImportReport::default();
+
+        let http = self.http.clone();
+        let cf_key = self.config.curseforge_api_key.clone();
+        let gh_token = self.config.github_token.clone();
+        let cf = CurseForgeClient::new(&http, &cf_key);
+        let gh = GitHubClient::new(&http, &gh_token);
+        let wowi = WowiClient::new(&http);
+        let tukui = TukuiClient::new(&http);
+
+        // Batch-fetch all CurseForge IDs referenced in the profile
+        let cf_ids: Vec<u32> = profile
+            .addons
+            .iter()
+            .filter_map(|a| a.curseforge_id)
+            .collect();
+        let cf_mods = if cf.is_configured() && !cf_ids.is_empty() {
+            cf.get_mods(&cf_ids).await.unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+
+        for entry in &profile.addons {
+            // Check if already installed in target_flavor
+            let already = self
+                .state
+                .flavors
+                .get(&target_flavor)
+                .map(|list| {
+                    list.iter().any(|existing| {
+                        (entry.curseforge_id.is_some()
+                            && existing.curseforge_id == entry.curseforge_id)
+                            || (entry.github_repo.is_some()
+                                && existing.github_repo.as_deref().map(|s| s.to_ascii_lowercase())
+                                    == entry.github_repo.as_deref().map(|s| s.to_ascii_lowercase()))
+                            || (entry.wowi_id.is_some() && existing.wowi_id == entry.wowi_id)
+                            || (entry.tukui_slug.is_some()
+                                && existing.tukui_slug.as_deref().map(|s| s.to_ascii_lowercase())
+                                    == entry.tukui_slug.as_deref().map(|s| s.to_ascii_lowercase()))
+                            || existing.name.eq_ignore_ascii_case(&entry.name)
+                    })
+                })
+                .unwrap_or(false);
+
+            if already {
+                report.already_present.push(entry.name.clone());
+                continue;
+            }
+
+            // Build a SearchResult from the available provider metadata
+            let mut candidate: Option<SearchResult> = None;
+
+            if let Some(cf_id) = entry.curseforge_id {
+                if let Some(m) = cf_mods.get(&cf_id) {
+                    let files = cf
+                        .get_mod_files(cf_id, target_flavor)
+                        .await
+                        .unwrap_or_default();
+                    let best = pick_best_cf_file(&files, target_flavor, entry.channel);
+                    let allow_dist = m.allow_mod_distribution.unwrap_or(true);
+                    let gh_repo = entry.github_repo.clone().or_else(|| {
+                        m.links
+                            .as_ref()
+                            .and_then(|l| {
+                                l.source_url
+                                    .as_deref()
+                                    .and_then(providers::extract_github_repo)
+                                    .or_else(|| {
+                                        l.issues_url
+                                            .as_deref()
+                                            .and_then(providers::extract_github_repo)
+                                    })
+                            })
+                            .or_else(|| {
+                                providers::known_github_fallback(cf_id).map(|s| s.to_string())
+                            })
+                    });
+                    if best.is_some() || gh_repo.is_some() {
+                        candidate = Some(SearchResult {
+                            provider: ProviderKind::CurseForge,
+                            external_id: format!("cf:{cf_id}"),
+                            name: m.name.clone(),
+                            author: m
+                                .authors
+                                .as_ref()
+                                .and_then(|a| a.first())
+                                .map(|a| a.name.clone())
+                                .unwrap_or_default(),
+                            summary: m.summary.clone().unwrap_or_default(),
+                            download_count: m.download_count.unwrap_or(0),
+                            latest_version: best
+                                .as_ref()
+                                .map(|f| {
+                                    f.display_name
+                                        .clone()
+                                        .unwrap_or_else(|| f.file_name.clone())
+                                })
+                                .unwrap_or_else(|| "Latest".into()),
+                            website_url: m.links.as_ref().and_then(|l| l.website_url.clone()),
+                            curseforge_id: Some(cf_id),
+                            curseforge_slug: Some(m.slug.clone()),
+                            github_repo: gh_repo,
+                            wowi_id: entry.wowi_id,
+                            tukui_slug: entry.tukui_slug.clone(),
+                            allow_distribution: allow_dist,
+                            direct_download_url: if allow_dist {
+                                best.as_ref().and_then(|f| f.download_url.clone())
+                            } else {
+                                None
+                            },
+                            file_name: best.as_ref().map(|f| f.file_name.clone()),
+                            file_id: best.as_ref().map(|f| f.id),
+                        });
+                    }
+                }
+            }
+
+            if candidate.is_none() {
+                if let Some(ref repo) = entry.github_repo {
+                    if let Ok(item) = gh.inspect_repo(repo, target_flavor).await {
+                        candidate = Some(item);
+                    }
+                }
+            }
+
+            if candidate.is_none() {
+                if let Some(wid) = entry.wowi_id {
+                    if let Ok(Some(det)) = wowi.get_details(wid).await {
+                        candidate = Some(SearchResult {
+                            provider: ProviderKind::WoWInterface,
+                            external_id: format!("wowi:{wid}"),
+                            name: det.title,
+                            author: det.author.unwrap_or_default(),
+                            summary: det.description.unwrap_or_default(),
+                            download_count: 0,
+                            latest_version: det.version.unwrap_or_else(|| "Latest".into()),
+                            website_url: Some(format!(
+                                "https://www.wowinterface.com/downloads/info{wid}.html"
+                            )),
+                            curseforge_id: None,
+                            curseforge_slug: None,
+                            github_repo: None,
+                            wowi_id: Some(wid),
+                            tukui_slug: None,
+                            allow_distribution: true,
+                            direct_download_url: det.download_uri,
+                            file_name: det.file_name,
+                            file_id: Some(wid),
+                        });
+                    }
+                }
+            }
+
+            if candidate.is_none() {
+                if let Some(ref slug) = entry.tukui_slug {
+                    if let Ok(res) = tukui.search(slug).await {
+                        candidate = res.into_iter().find(|r| {
+                            r.tukui_slug
+                                .as_deref()
+                                .map(|s| s.eq_ignore_ascii_case(slug))
+                                .unwrap_or(false)
+                        });
+                    }
+                }
+            }
+
+            let Some(item) = candidate else {
+                report.skipped_unresolvable.push(entry.name.clone());
+                continue;
+            };
+
+            match self.install_search_result(target_flavor, &item).await {
+                Ok(_) => {
+                    // Apply imported per-addon settings
+                    if let Some(list) = self.state.flavors.get_mut(&target_flavor) {
+                        if let Some(a) = list.iter_mut().find(|a| a.id == item.external_id) {
+                            a.channel = entry.channel;
+                            a.auto_update_disabled = entry.auto_update_disabled;
+                            a.ignored = entry.ignored;
+                        }
+                    }
+                    report.installed.push(entry.name.clone());
+                }
+                Err(e) => {
+                    report.failed.push((entry.name.clone(), e.to_string()));
+                }
+            }
+        }
+
+        let _ = Config::save_state(&self.state);
+        Ok(report)
+    }
+
+    /// Resolve a `curseforge://install?addonId=<id>&fileId=<id>` browser URI into a ready-to-install
+    /// target, automatically detecting the best WoW flavor from the file metadata.
+    pub async fn resolve_curseforge_uri(
+        &self,
+        uri: &uri_handler::CurseForgeUri,
+        fallback_flavor: Flavor,
+    ) -> Result<uri_handler::ResolvedUriInstall> {
+        let cf = CurseForgeClient::new(&self.http, &self.config.curseforge_api_key);
+        if !cf.is_configured() {
+            bail!(
+                "CurseForge API key is required to resolve curseforge:// install links. Add your free key in Settings."
+            );
+        }
+
+        let mods = cf.get_mods(&[uri.addon_id]).await?;
+        let m = mods
+            .get(&uri.addon_id)
+            .with_context(|| format!("CurseForge addon #{} was not found", uri.addon_id))?;
+
+        let detected_flavors: Vec<Flavor> =
+            self.detected_flavors().into_iter().map(|d| d.flavor).collect();
+
+        // 1. If the browser gave an exact `fileId`, fetch that exact file record first
+        let mut chosen_file = if let Some(fid) = uri.file_id {
+            cf.get_mod_file(uri.addon_id, fid).await.ok()
+        } else {
+            None
+        };
+
+        // 2. Determine which WoW flavors the chosen file supports
+        let mut supported_flavors: Vec<Flavor> = Vec::new();
+        if let Some(ref f) = chosen_file {
+            if let Some(ref svs) = f.sortable_game_versions {
+                for sv in svs {
+                    if let Some(tid) = sv.game_version_type_id {
+                        if let Some(fl) = Flavor::from_curseforge_type_id(tid) {
+                            if !supported_flavors.contains(&fl) {
+                                supported_flavors.push(fl);
+                            }
+                        }
+                    }
+                }
+            }
+            if supported_flavors.is_empty() {
+                if let Some(ref gvs) = f.game_versions {
+                    for &fl in Flavor::ALL {
+                        if gvs
+                            .iter()
+                            .any(|v| fl.version_prefixes().iter().any(|p| v.starts_with(p)))
+                            && !supported_flavors.contains(&fl)
+                        {
+                            supported_flavors.push(fl);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pick best matching detected flavor
+        let recommended_flavor = if supported_flavors.contains(&fallback_flavor) {
+            fallback_flavor
+        } else if let Some(&fl) = supported_flavors
+            .iter()
+            .find(|fl| detected_flavors.contains(fl))
+        {
+            fl
+        } else if let Some(&fl) = supported_flavors.first() {
+            fl
+        } else {
+            fallback_flavor
+        };
+
+        // 3. If no exact fileId was given (or fetch failed), pick best file for recommended_flavor
+        if chosen_file.is_none() {
+            let files = cf
+                .get_mod_files(uri.addon_id, recommended_flavor)
+                .await
+                .unwrap_or_default();
+            chosen_file = pick_best_cf_file(&files, recommended_flavor, Default::default())
+                .or_else(|| {
+                    pick_best_cf_file(
+                        m.latest_files.as_deref().unwrap_or(&[]),
+                        recommended_flavor,
+                        Default::default(),
+                    )
+                });
+        }
+
+        let allow_dist = m.allow_mod_distribution.unwrap_or(true);
+        let github_repo = m
+            .links
+            .as_ref()
+            .and_then(|l| {
+                l.source_url
+                    .as_deref()
+                    .and_then(providers::extract_github_repo)
+                    .or_else(|| {
+                        l.issues_url
+                            .as_deref()
+                            .and_then(providers::extract_github_repo)
+                    })
+            })
+            .or_else(|| providers::known_github_fallback(uri.addon_id).map(|s| s.to_string()));
+
+        let mut direct_url = if allow_dist {
+            chosen_file
+                .as_ref()
+                .and_then(|f| f.download_url.clone())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let mut file_name = chosen_file.as_ref().map(|f| f.file_name.clone());
+        let mut version_label = chosen_file
+            .as_ref()
+            .map(|f| {
+                f.display_name
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| f.file_name.clone())
+            })
+            .unwrap_or_else(|| "Latest".into());
+        let mut via_github_fallback = false;
+
+        // If CurseForge opted out of 3rd-party API downloads, check GitHub fallback right away
+        if direct_url.is_none() && self.config.enable_fallback_sources {
+            if let Some(ref repo) = github_repo {
+                let gh = GitHubClient::new(&self.http, &self.config.github_token);
+                if let Ok(Some(u)) = gh
+                    .fetch_latest_update(repo, recommended_flavor, Default::default(), "", true)
+                    .await
+                {
+                    if u.download_url.is_some() {
+                        direct_url = u.download_url;
+                        file_name = Some(u.file_name);
+                        version_label = u.latest_version;
+                        via_github_fallback = true;
+                    }
+                }
+            }
+        }
+
+        let item = SearchResult {
+            provider: if via_github_fallback {
+                ProviderKind::GitHub
+            } else {
+                ProviderKind::CurseForge
+            },
+            external_id: format!("cf:{}", uri.addon_id),
+            name: m.name.clone(),
+            author: m
+                .authors
+                .as_ref()
+                .and_then(|a| a.first())
+                .map(|a| a.name.clone())
+                .unwrap_or_default(),
+            summary: m.summary.clone().unwrap_or_default(),
+            download_count: m.download_count.unwrap_or(0),
+            latest_version: version_label.clone(),
+            website_url: m.links.as_ref().and_then(|l| l.website_url.clone()),
+            curseforge_id: Some(uri.addon_id),
+            curseforge_slug: Some(m.slug.clone()),
+            github_repo,
+            wowi_id: None,
+            tukui_slug: None,
+            allow_distribution: allow_dist,
+            direct_download_url: direct_url,
+            file_name: file_name.clone(),
+            file_id: chosen_file.as_ref().map(|f| f.id).or(uri.file_id),
+        };
+
+        Ok(uri_handler::ResolvedUriInstall {
+            uri: uri.clone(),
+            item,
+            recommended_flavor,
+            supported_flavors,
+            file_name,
+            version_label,
+            via_github_fallback,
+        })
+    }
 }
 
 fn parse_direct_github_input(q: &str) -> Option<String> {
-    if q.contains("github.com/") {
-        return providers::extract_github_repo(q);
+    let trimmed = q.trim();
+    if trimmed.contains("github.com/") {
+        return providers::extract_github_repo(trimmed);
     }
-    if q.contains('/') && !q.contains(' ') && q.split('/').count() == 2 {
-        let (a, b) = q.split_once('/')?;
+    if let Some(rest) = trimmed.strip_prefix("gh:") {
+        return parse_direct_github_input(rest);
+    }
+    if trimmed.contains('/')
+        && !trimmed.contains(' ')
+        && !trimmed.contains("://")
+        && trimmed.split('/').count() == 2
+    {
+        let (a, b) = trimmed.split_once('/')?;
+        let b = b.trim_end_matches(".git");
         if !a.is_empty() && !b.is_empty() {
             return Some(format!("{a}/{b}"));
         }
     }
     None
+}
+
+fn parse_wowi_url_or_id(q: &str) -> Option<u32> {
+    let trimmed = q.trim();
+    if let Some(rest) = trimmed.strip_prefix("wowi:") {
+        return rest.trim().parse::<u32>().ok();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.contains("wowinterface.com") {
+        return None;
+    }
+    // `.../downloads/info12345-AddonName.html`, `.../downloads/download12345-...`, `fileinfo.php?id=12345`
+    if let Some(idx) = lower.find("id=") {
+        let digits: String = trimmed[idx + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            return Some(n);
+        }
+    }
+    for prefix in ["info", "download", "fileinfo"] {
+        if let Some(idx) = lower.find(&format!("/{prefix}")) {
+            let start = idx + 1 + prefix.len();
+            let digits: String = trimmed[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn parse_curseforge_web_slug(q: &str) -> Option<String> {
+    let lower = q.trim().to_ascii_lowercase();
+    let idx = lower.find("curseforge.com/wow/addons/")?;
+    let rest = &q.trim()[idx + "curseforge.com/wow/addons/".len()..];
+    let slug = rest.split(['/', '?', '#']).next()?.trim();
+    if slug.is_empty() {
+        None
+    } else {
+        Some(slug.to_string())
+    }
+}
+
+fn parse_tukui_url_or_slug(q: &str) -> Option<String> {
+    let trimmed = q.trim();
+    if let Some(rest) = trimmed.strip_prefix("tukui:") {
+        let s = rest.trim();
+        return if s.is_empty() { None } else { Some(s.to_string()) };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.contains("tukui.org") {
+        return None;
+    }
+    if lower.contains("elvui") {
+        return Some("elvui".into());
+    }
+    if lower.contains("tukui") {
+        return Some("tukui".into());
+    }
+    None
+}
+
+fn is_direct_zip_url(q: &str) -> bool {
+    let lower = q.trim().to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return false;
+    }
+    let path_only = lower.split(['?', '#']).next().unwrap_or("");
+    path_only.ends_with(".zip")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_direct_browse_urls() {
+        assert_eq!(
+            parse_direct_github_input("https://github.com/BigWigsMods/BigWigs/releases"),
+            Some("BigWigsMods/BigWigs".into())
+        );
+        assert_eq!(
+            parse_direct_github_input("gh:Tercioo/Details-Damage-Meter"),
+            Some("Tercioo/Details-Damage-Meter".into())
+        );
+        assert_eq!(
+            parse_wowi_url_or_id("https://www.wowinterface.com/downloads/info12995-Bagnon.html"),
+            Some(12995)
+        );
+        assert_eq!(
+            parse_wowi_url_or_id("https://www.wowinterface.com/downloads/fileinfo.php?id=25687"),
+            Some(25687)
+        );
+        assert_eq!(
+            parse_wowi_url_or_id("wowi:12995"),
+            Some(12995)
+        );
+        assert_eq!(
+            parse_curseforge_web_slug("https://www.curseforge.com/wow/addons/deadly-boss-mods/files/12345"),
+            Some("deadly-boss-mods".into())
+        );
+        assert_eq!(
+            parse_tukui_url_or_slug("https://www.tukui.org/download.php?ui=elvui"),
+            Some("elvui".into())
+        );
+        assert!(is_direct_zip_url("https://example.com/files/MyAddon-1.2.3.zip?dl=1"));
+        assert!(!is_direct_zip_url("https://github.com/BigWigsMods/BigWigs"));
+    }
 }

@@ -49,7 +49,7 @@ enum Cmd {
         #[arg(long)]
         source: Option<String>,
     },
-    /// Install an addon by `cf:<id>`, `gh:<owner/repo>`, `wowi:<id>`, `tukui:<slug>`, or local `.zip`
+    /// Install an addon by `cf:<id>`, `gh:<owner/repo>`, `wowi:<id>`, `tukui:<slug>`, URL, `curseforge://` URI, or local `.zip`
     Install {
         target: String,
         #[arg(long, default_value = "retail")]
@@ -94,6 +94,44 @@ enum Cmd {
     BackupWtf {
         #[arg(long, default_value = "retail")]
         flavor: String,
+    },
+    /// Restore a saved WTF backup zip (creates an automatic pre-restore safety backup first)
+    RestoreWtf {
+        backup: PathBuf,
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+    },
+    /// Scan (and optionally back up + clean) orphaned SavedVariables files in WTF/
+    CleanSavedVars {
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+        /// Actually delete detected orphaned files (after creating a full WTF backup)
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Export a flavor's installed addon list as a compact WF1 share code or JSON file
+    Export {
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+        /// Output a compact WF1:... share code instead of pretty JSON
+        #[arg(long)]
+        code: bool,
+        /// Optional output file path (defaults to stdout)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Import an addon list from a WF1:... share code or exported JSON file and install missing addons
+    Import {
+        /// WF1:... share code or path to an exported JSON file
+        source: String,
+        #[arg(long, default_value = "retail")]
+        flavor: String,
+    },
+    /// Register (or unregister) WoWForge as the OS handler for curseforge:// browser install links
+    RegisterUri {
+        /// Unregister instead of registering
+        #[arg(long)]
+        disable: bool,
     },
 }
 
@@ -268,6 +306,23 @@ async fn main() -> Result<()> {
             let path = PathBuf::from(&target);
             if path.is_file() && target.to_ascii_lowercase().ends_with(".zip") {
                 let msg = engine.install_local_zip(f, &path, None)?;
+                println!("{msg}");
+                return Ok(());
+            }
+            if let Some(cf_uri) = wowforge_core::uri_handler::parse_curseforge_uri(&target) {
+                let resolved = engine.resolve_curseforge_uri(&cf_uri, f).await?;
+                let target_f = resolved.recommended_flavor;
+                let msg = engine.install_search_result(target_f, &resolved.item).await?;
+                println!("{msg} ({})", target_f.label());
+                return Ok(());
+            }
+            if target.starts_with("http://") || target.starts_with("https://") {
+                let results = engine.search(&target, f, None).await?;
+                let item = results
+                    .into_iter()
+                    .next()
+                    .context("No installable addon resolved from URL")?;
+                let msg = engine.install_search_result(f, &item).await?;
                 println!("{msg}");
                 return Ok(());
             }
@@ -517,6 +572,90 @@ async fn main() -> Result<()> {
             let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
             let dest = engine.backup_wtf(f)?;
             println!("Backed up {} WTF to {}", f.label(), dest.display());
+        }
+        Cmd::RestoreWtf { backup, flavor } => {
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            let safety = engine.restore_wtf(f, &backup)?;
+            if let Some(sb) = safety {
+                println!("Safety backup created at {}", sb.display());
+            }
+            println!("Restored {} WTF from {}", f.label(), backup.display());
+        }
+        Cmd::CleanSavedVars { flavor, apply } => {
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            engine.scan_flavor(f)?;
+            let orphans = engine.scan_orphaned_saved_variables(f);
+            if orphans.is_empty() {
+                println!("No orphaned SavedVariables found in {}.", f.label());
+                return Ok(());
+            }
+            println!(
+                "Found {} orphaned SavedVariables file(s) in {}:",
+                orphans.len(),
+                f.label()
+            );
+            for o in &orphans {
+                println!("  {} ({:.1} KB)", o.rel_path, o.size_bytes as f64 / 1024.0);
+            }
+            if apply {
+                let paths: Vec<PathBuf> = orphans.into_iter().map(|o| o.path).collect();
+                let (removed, backup) = engine.clean_orphaned_saved_variables(f, &paths)?;
+                println!(
+                    "Removed {removed} file(s). Pre-clean WTF backup saved at {}",
+                    backup.display()
+                );
+            } else {
+                println!("Dry run only. Re-run with --apply to back up WTF and delete these files.");
+            }
+        }
+        Cmd::Export { flavor, code, out } => {
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            engine.scan_flavor(f)?;
+            let profile = engine.export_flavor_profile(f);
+            let body = if code {
+                wowforge_core::profile_sync::encode_share_code(&profile)?
+            } else {
+                wowforge_core::profile_sync::export_profile_json(&profile)?
+            };
+            if let Some(path) = out {
+                std::fs::write(&path, &body)?;
+                println!(
+                    "Exported {} ({} addons) to {}",
+                    f.label(),
+                    profile.addons.len(),
+                    path.display()
+                );
+            } else {
+                println!("{body}");
+            }
+        }
+        Cmd::Import { source, flavor } => {
+            let f = Flavor::from_cli_str(&flavor).context("Invalid flavor")?;
+            let p = PathBuf::from(&source);
+            let raw = if p.is_file() {
+                std::fs::read_to_string(&p)
+                    .with_context(|| format!("Failed to read {}", p.display()))?
+            } else {
+                source
+            };
+            let profile = wowforge_core::profile_sync::parse_profile_import(&raw)?;
+            println!(
+                "Importing {} addon(s) into {}...",
+                profile.addons.len(),
+                f.label()
+            );
+            let report = engine.import_flavor_profile(f, &profile).await?;
+            println!("{}", report.summary_line());
+            for name in &report.installed {
+                println!("  [INSTALLED] {name}");
+            }
+            for (name, err) in &report.failed {
+                eprintln!("  [FAILED] {name}: {err}");
+            }
+        }
+        Cmd::RegisterUri { disable } => {
+            let msg = wowforge_core::uri_handler::set_curseforge_uri_registered(!disable)?;
+            println!("{msg}");
         }
     }
 

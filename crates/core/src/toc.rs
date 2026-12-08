@@ -13,6 +13,7 @@ pub struct TocMeta {
     pub wago_id: Option<String>,
     pub wowi_id: Option<u32>,
     pub dependencies: Vec<String>,
+    pub saved_variables: Vec<String>,
     pub toc_files: Vec<PathBuf>,
 }
 
@@ -145,6 +146,14 @@ pub fn parse_addon_folder(dir: &Path) -> Option<TocMeta> {
                         let d = dep.trim().to_string();
                         if !d.is_empty() && !meta.dependencies.contains(&d) {
                             meta.dependencies.push(d);
+                        }
+                    }
+                }
+                "savedvariables" | "savedvariablespercharacter" => {
+                    for var in val.split(',') {
+                        let v = var.trim().to_string();
+                        if !v.is_empty() && !meta.saved_variables.contains(&v) {
+                            meta.saved_variables.push(v);
                         }
                     }
                 }

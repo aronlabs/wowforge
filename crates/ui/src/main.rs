@@ -11,12 +11,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use theme::*;
 use wowforge_core::config::Config;
+use wowforge_core::installer::{self, OrphanedSavedVar, WtfBackupEntry};
 use wowforge_core::model::{
     AddonVersionEntry, DetectedFlavor, Flavor, InstalledAddon, LocalZipCandidate, PersistedState,
     ProviderKind, ReleaseChannel, SearchResult,
 };
+use wowforge_core::profile_sync;
 use wowforge_core::providers::curseforge::CurseForgeClient;
 use wowforge_core::self_update::{self, AppReleaseInfo};
+use wowforge_core::uri_handler::{self, ResolvedUriInstall};
 use wowforge_core::WoWForgeEngine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +38,34 @@ enum AddonFilter {
     Fallback,
     BrowserOnly,
     Ignored,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddonSort {
+    UpdatesFirst,
+    NameAsc,
+    RecentlyUpdated,
+    Source,
+}
+
+impl AddonSort {
+    fn label(self) -> &'static str {
+        match self {
+            AddonSort::UpdatesFirst => "Updates First",
+            AddonSort::NameAsc => "Name A-Z",
+            AddonSort::RecentlyUpdated => "Recently Updated",
+            AddonSort::Source => "Source",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            AddonSort::UpdatesFirst => AddonSort::NameAsc,
+            AddonSort::NameAsc => AddonSort::RecentlyUpdated,
+            AddonSort::RecentlyUpdated => AddonSort::Source,
+            AddonSort::Source => AddonSort::UpdatesFirst,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +101,7 @@ enum BgEvent {
         manual: bool,
     },
     AppUpdateInstalled(Result<PathBuf, String>),
+    UriResolved(Result<ResolvedUriInstall, String>),
     Toast(String, bool),
 }
 
@@ -88,6 +120,7 @@ struct WoWForgeApp {
     // My Addons state
     search_installed: String,
     addon_filter: AddonFilter,
+    addon_sort: AddonSort,
     expanded_addon: Option<String>,
     github_edit_buf: String,
     confirm_remove_id: Option<String>,
@@ -114,6 +147,18 @@ struct WoWForgeApp {
     tray_running: bool,
     #[allow(dead_code)]
     win_autostart: bool,
+    uri_handler_registered: bool,
+    profile_import_buf: String,
+    wtf_backups: Vec<WtfBackupEntry>,
+    confirm_restore_path: Option<PathBuf>,
+    orphaned_svs: Vec<OrphanedSavedVar>,
+    selected_orphans: HashSet<PathBuf>,
+    orphans_scanned_flavor: Option<Flavor>,
+
+    // URI install modal & single-instance heartbeat
+    uri_install_modal: Option<(ResolvedUriInstall, Flavor)>,
+    last_heartbeat: std::time::Instant,
+    last_uri_poll: std::time::Instant,
 
     // Busy / Toast / Modal / Self-Update
     busy_label: Option<String>,
@@ -123,12 +168,20 @@ struct WoWForgeApp {
     app_update_dismissed: bool,
 }
 
+impl Drop for WoWForgeApp {
+    fn drop(&mut self) {
+        uri_handler::clear_ui_alive();
+    }
+}
+
 impl WoWForgeApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         start_tab: Tab,
         palette_override: Option<DarkPalette>,
+        initial_uri: Option<String>,
     ) -> Self {
+        uri_handler::mark_ui_alive();
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -153,6 +206,8 @@ impl WoWForgeApp {
             let _ = engine.scan_flavor(d.flavor);
         }
         let downloads = engine.scan_downloads(active_flavor);
+        let wtf_backups = installer::list_wtf_backups();
+        let now = std::time::Instant::now();
 
         let mut app = Self {
             rt,
@@ -166,6 +221,7 @@ impl WoWForgeApp {
             active_palette,
             search_installed: String::new(),
             addon_filter: AddonFilter::All,
+            addon_sort: AddonSort::UpdatesFirst,
             expanded_addon: None,
             github_edit_buf: String::new(),
             confirm_remove_id: None,
@@ -183,6 +239,16 @@ impl WoWForgeApp {
             new_wow_root: String::new(),
             tray_running: is_tray_service_active(),
             win_autostart: is_windows_autostart_enabled(),
+            uri_handler_registered: uri_handler::is_curseforge_uri_registered(),
+            profile_import_buf: String::new(),
+            wtf_backups,
+            confirm_restore_path: None,
+            orphaned_svs: Vec::new(),
+            selected_orphans: HashSet::new(),
+            orphans_scanned_flavor: None,
+            uri_install_modal: None,
+            last_heartbeat: now,
+            last_uri_poll: now,
             busy_label: None,
             toast: None,
             changelog_modal: None,
@@ -190,7 +256,9 @@ impl WoWForgeApp {
             app_update_dismissed: false,
         };
 
-        if app.state.last_check.is_none() && !app.flavors.is_empty() {
+        if let Some(uri_raw) = initial_uri {
+            app.handle_incoming_uri(&uri_raw, cc.egui_ctx.clone());
+        } else if app.state.last_check.is_none() && !app.flavors.is_empty() {
             app.spawn_check_updates(app.active_flavor, cc.egui_ctx.clone());
         }
         if app.config.check_app_updates {
@@ -235,6 +303,213 @@ impl WoWForgeApp {
             .iter()
             .map(|d| self.updates_count_for(d.flavor))
             .sum()
+    }
+
+    fn total_direct_updates_count(&self) -> usize {
+        self.flavors
+            .iter()
+            .map(|d| {
+                self.state
+                    .flavors
+                    .get(&d.flavor)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|a| {
+                                a.has_update()
+                                    && a.latest_update
+                                        .as_ref()
+                                        .and_then(|u| u.download_url.as_ref())
+                                        .is_some()
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .sum()
+    }
+
+    fn spawn_check_all_flavors(&mut self, ctx: egui::Context) {
+        self.busy_label = Some("Checking updates across all WoW flavors…".into());
+        let tx = self.tx.clone();
+        let active_flavor = self.active_flavor;
+        self.rt.spawn(async move {
+            let res = async {
+                let mut engine = WoWForgeEngine::load()?;
+                let per_flavor = engine.check_all_flavors().await?;
+                let mut auto_updated_total = 0usize;
+                if engine.config.auto_update_enabled {
+                    for (fl, _) in &per_flavor {
+                        if let Ok(names) = engine.auto_update_eligible(*fl).await {
+                            auto_updated_total += names.len();
+                        }
+                    }
+                }
+                let remaining_total: usize = per_flavor
+                    .iter()
+                    .map(|(fl, _)| {
+                        engine
+                            .state
+                            .flavors
+                            .get(fl)
+                            .map(|list| list.iter().filter(|a| a.has_update()).count())
+                            .unwrap_or(0)
+                    })
+                    .sum();
+                let checked_count = per_flavor.len();
+                let flavors = engine.detected_flavors();
+                let downloads = engine.scan_downloads(active_flavor);
+                Ok::<_, anyhow::Error>((
+                    engine.config,
+                    engine.state,
+                    flavors,
+                    downloads,
+                    checked_count,
+                    auto_updated_total,
+                    remaining_total,
+                ))
+            }
+            .await;
+
+            match res {
+                Ok((config, state, flavors, downloads, checked, auto_n, rem)) => {
+                    let msg = if auto_n > 0 && rem > 0 {
+                        format!(
+                            "Checked {checked} flavor(s): auto-updated {auto_n}, {rem} manual/opt-out left"
+                        )
+                    } else if auto_n > 0 {
+                        format!("Checked {checked} flavor(s): auto-updated {auto_n} addon(s)")
+                    } else if rem > 0 {
+                        format!("Checked {checked} flavor(s): {rem} update(s) available")
+                    } else {
+                        format!("Checked {checked} flavor(s): everything is up to date")
+                    };
+                    let _ = tx.send(BgEvent::StateReloaded {
+                        config,
+                        state,
+                        flavors,
+                        downloads,
+                        toast: Some((msg, false)),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::Toast(format!("Check all failed: {e}"), true));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_update_all_flavors(&mut self, ctx: egui::Context) {
+        self.busy_label = Some("Updating addons across all WoW flavors…".into());
+        let tx = self.tx.clone();
+        let active_flavor = self.active_flavor;
+        self.rt.spawn(async move {
+            let res = async {
+                let mut engine = WoWForgeEngine::load()?;
+                let (ok_n, err_n) = engine.update_all_flavors().await?;
+                let flavors = engine.detected_flavors();
+                let downloads = engine.scan_downloads(active_flavor);
+                Ok::<_, anyhow::Error>((engine.config, engine.state, flavors, downloads, ok_n, err_n))
+            }
+            .await;
+            match res {
+                Ok((config, state, flavors, downloads, ok_n, err_n)) => {
+                    let (msg, is_err) = if err_n > 0 {
+                        (
+                            format!("Updated {ok_n} addon(s) across all flavors ({err_n} failed)"),
+                            true,
+                        )
+                    } else if ok_n > 0 {
+                        (format!("Updated {ok_n} addon(s) across all flavors"), false)
+                    } else {
+                        ("No direct updates available across flavors".into(), false)
+                    };
+                    let _ = tx.send(BgEvent::StateReloaded {
+                        config,
+                        state,
+                        flavors,
+                        downloads,
+                        toast: Some((msg, is_err)),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::Toast(format!("Update all failed: {e}"), true));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_import_profile(
+        &mut self,
+        target_flavor: Flavor,
+        raw_input: String,
+        ctx: egui::Context,
+    ) {
+        let profile = match profile_sync::parse_profile_import(&raw_input) {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_toast(format!("Invalid profile: {e}"), true);
+                return;
+            }
+        };
+        let count = profile.addons.len();
+        self.busy_label = Some(format!(
+            "Importing {count} addon(s) into {}…",
+            target_flavor.label()
+        ));
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = async {
+                let mut engine = WoWForgeEngine::load()?;
+                let report = engine.import_flavor_profile(target_flavor, &profile).await?;
+                let flavors = engine.detected_flavors();
+                let downloads = engine.scan_downloads(target_flavor);
+                Ok::<_, anyhow::Error>((engine.config, engine.state, flavors, downloads, report))
+            }
+            .await;
+            match res {
+                Ok((config, state, flavors, downloads, report)) => {
+                    let is_err = !report.failed.is_empty() && report.installed.is_empty();
+                    let _ = tx.send(BgEvent::StateReloaded {
+                        config,
+                        state,
+                        flavors,
+                        downloads,
+                        toast: Some((report.summary_line(), is_err)),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::Toast(format!("Profile import failed: {e}"), true));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_incoming_uri(&mut self, raw: &str, ctx: egui::Context) {
+        let Some(parsed) = uri_handler::parse_curseforge_uri(raw) else {
+            self.set_toast(format!("Unrecognized CurseForge URI: {raw}"), true);
+            return;
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.busy_label = Some(format!(
+            "Resolving CurseForge addon #{} from browser link…",
+            parsed.addon_id
+        ));
+        let fallback_flavor = self.active_flavor;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let out = async {
+                let engine = WoWForgeEngine::load()?;
+                engine.resolve_curseforge_uri(&parsed, fallback_flavor).await
+            }
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::UriResolved(out));
+            ctx.request_repaint();
+        });
     }
 
     fn spawn_check_updates(&mut self, flavor: Flavor, ctx: egui::Context) {
@@ -734,10 +1009,21 @@ impl WoWForgeApp {
                                     false,
                                 );
                             } else {
+                                uri_handler::clear_ui_alive();
                                 std::process::exit(0);
                             }
                         }
                         Err(e) => self.set_toast(format!("Self-update failed: {e}"), true),
+                    }
+                }
+                BgEvent::UriResolved(res) => {
+                    self.busy_label = None;
+                    match res {
+                        Ok(resolved) => {
+                            let target = resolved.recommended_flavor;
+                            self.uri_install_modal = Some((resolved, target));
+                        }
+                        Err(e) => self.set_toast(e, true),
                     }
                 }
                 BgEvent::Toast(msg, is_err) => {
@@ -777,6 +1063,20 @@ impl eframe::App for WoWForgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_bg_events();
         self.handle_dropped_files(ctx);
+
+        // Single-instance heartbeat & incoming `curseforge://` URI handoff polling
+        if self.last_heartbeat.elapsed().as_secs() >= 2 {
+            uri_handler::mark_ui_alive();
+            self.last_heartbeat = std::time::Instant::now();
+        }
+        if self.last_uri_poll.elapsed().as_millis() >= 500 {
+            self.last_uri_poll = std::time::Instant::now();
+            for raw_uri in uri_handler::take_pending_uris() {
+                self.handle_incoming_uri(&raw_uri, ctx.clone());
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(750));
+
         let p = self.pal();
 
         // Left navigation sidebar
@@ -860,6 +1160,8 @@ impl eframe::App for WoWForgeApp {
                 {
                     self.active_tab = Tab::Settings;
                     self.tray_running = is_tray_service_active();
+                    self.uri_handler_registered = uri_handler::is_curseforge_uri_registered();
+                    self.wtf_backups = installer::list_wtf_backups();
                 }
 
                 let spacer = (ui.available_height() - 122.0).max(16.0);
@@ -1218,6 +1520,151 @@ impl eframe::App for WoWForgeApp {
                 );
             }
         }
+
+        // Floating `curseforge://` Browser Install Modal
+        if let Some((resolved, mut target_flavor)) = self.uri_install_modal.clone() {
+            let mut open = true;
+            let mut close_modal = false;
+            let mut confirm_install = false;
+            let busy = self.busy_label.is_some();
+
+            egui::Window::new("Install from CurseForge Link")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_size(Vec2::new(520.0, 280.0))
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&resolved.item.name)
+                                .size(16.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        if resolved.via_github_fallback {
+                            pill_badge(ui, "GitHub Fallback", p.primary, p.primary_bg);
+                        } else {
+                            pill_badge(ui, "CurseForge", p.secondary, p.secondary_bg);
+                        }
+                    });
+                    if !resolved.item.author.is_empty() {
+                        ui.label(
+                            RichText::new(format!("by {}", resolved.item.author))
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                    }
+                    if !resolved.item.summary.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(&resolved.item.summary)
+                                .size(12.5)
+                                .color(p.text_secondary),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Version: {}  ·  File: {}",
+                            resolved.version_label,
+                            resolved.file_name.as_deref().unwrap_or("—")
+                        ))
+                        .size(12.0)
+                        .color(p.text_secondary),
+                    );
+                    if !resolved.supported_flavors.is_empty() {
+                        let fl_names: Vec<&str> = resolved
+                            .supported_flavors
+                            .iter()
+                            .map(|f| f.label())
+                            .collect();
+                        ui.label(
+                            RichText::new(format!("Supported flavors: {}", fl_names.join(", ")))
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Install into:")
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        let flavor_choices: Vec<Flavor> = if self.flavors.is_empty() {
+                            vec![target_flavor]
+                        } else {
+                            self.flavors.iter().map(|d| d.flavor).collect()
+                        };
+                        for fl in flavor_choices {
+                            let sel = target_flavor == fl;
+                            if tinted_pill_button(
+                                ui,
+                                p,
+                                fl.label(),
+                                if sel { p.primary } else { p.text_secondary },
+                                if sel { p.primary_bg } else { p.bg_card_alt },
+                                true,
+                            )
+                            .clicked()
+                            {
+                                target_flavor = fl;
+                            }
+                        }
+                    });
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if resolved.item.direct_download_url.is_some() {
+                                if pill_button(
+                                    ui,
+                                    p,
+                                    &format!("Install into {}", target_flavor.label()),
+                                    true,
+                                    !busy,
+                                )
+                                .clicked()
+                                {
+                                    confirm_install = true;
+                                }
+                            } else if let Some(ref url) = resolved.item.website_url {
+                                if tinted_pill_button(
+                                    ui,
+                                    p,
+                                    "Open CurseForge Page ↗",
+                                    p.warning,
+                                    p.warning_bg,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    let _ = open::that(url);
+                                    close_modal = true;
+                                }
+                            }
+                            if pill_button(ui, p, "Cancel", false, true).clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+                });
+
+            if confirm_install {
+                self.active_flavor = target_flavor;
+                self.spawn_install_search(resolved.item, ctx.clone());
+                self.uri_install_modal = None;
+            } else if !open || close_modal {
+                self.uri_install_modal = None;
+            } else {
+                self.uri_install_modal = Some((resolved, target_flavor));
+            }
+        }
     }
 }
 
@@ -1302,6 +1749,22 @@ impl WoWForgeApp {
                     .map(|a| a.id.clone())
                     .collect();
 
+                let total_direct = self.total_direct_updates_count();
+                if self.flavors.len() > 1 && total_direct > direct_ids.len() {
+                    if tinted_pill_button(
+                        ui,
+                        p,
+                        &format!("Update All Flavors ({total_direct})"),
+                        p.primary,
+                        p.primary_bg,
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        self.spawn_update_all_flavors(ctx.clone());
+                    }
+                }
+
                 let upd_label = if direct_ids.is_empty() {
                     "Update All".to_string()
                 } else {
@@ -1312,6 +1775,11 @@ impl WoWForgeApp {
                 }
                 if pill_button(ui, p, "Check Updates", false, !busy).clicked() {
                     self.spawn_check_updates(self.active_flavor, ctx.clone());
+                }
+                if self.flavors.len() > 1
+                    && pill_button(ui, p, "Check All", false, !busy).clicked()
+                {
+                    self.spawn_check_all_flavors(ctx.clone());
                 }
             });
         });
@@ -1355,6 +1823,22 @@ impl WoWForgeApp {
                     self.addon_filter = filt;
                 }
             }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if tinted_pill_button(
+                    ui,
+                    p,
+                    &format!("Sort: {}", self.addon_sort.label()),
+                    p.text_secondary,
+                    p.bg_card,
+                    true,
+                )
+                .on_hover_text("Click to cycle sort order")
+                .clicked()
+                {
+                    self.addon_sort = self.addon_sort.next();
+                }
+            });
         });
 
         ui.add_space(10.0);
@@ -1386,10 +1870,24 @@ impl WoWForgeApp {
             .cloned()
             .collect();
 
-        addons.sort_by(|a, b| {
-            b.has_update()
+        addons.sort_by(|a, b| match self.addon_sort {
+            AddonSort::UpdatesFirst => b
+                .has_update()
                 .cmp(&a.has_update())
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+            AddonSort::NameAsc => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase()),
+            AddonSort::RecentlyUpdated => b
+                .installed_at
+                .cmp(&a.installed_at)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+            AddonSort::Source => a
+                .provider
+                .label()
+                .cmp(b.provider.label())
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
         });
 
         if addons.is_empty() {
@@ -1903,8 +2401,8 @@ impl WoWForgeApp {
         ui.horizontal(|ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.browse_query)
-                    .hint_text("Search WoWI/TukUI/CF, paste cf:<id> (e.g. 2382), or GitHub owner/repo…")
-                    .desired_width(420.0)
+                    .hint_text("Search or paste URL (GitHub, WoWI, CF, curseforge://, .zip) or cf:<id>…")
+                    .desired_width(450.0)
                     .margin(Margin::symmetric(12, 7)),
             );
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1959,14 +2457,14 @@ impl WoWForgeApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(28.0);
                     ui.label(
-                        RichText::new("Search CurseForge, WoWInterface, TukUI, or paste cf:<id> / GitHub owner/repo above.")
+                        RichText::new("Search CurseForge, WoWInterface, TukUI — or paste any direct URL, cf:<id>, or GitHub owner/repo.")
                             .size(13.5)
                             .color(p.text_secondary),
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Example: cf:2382  ·  moody/dejunk  ·  ollidiemaus/AutoPotion  ·  elvui")
-                            .size(12.0)
+                        RichText::new("Examples: cf:2382  ·  moody/dejunk  ·  https://github.com/BigWigsMods/BigWigs  ·  https://www.wowinterface.com/downloads/info12995  ·  https://.../addon.zip")
+                            .size(11.5)
                             .color(p.text_muted),
                     );
                     ui.add_space(28.0);
@@ -2552,14 +3050,430 @@ impl WoWForgeApp {
                             match WoWForgeEngine::load()
                                 .and_then(|e| e.backup_wtf(self.active_flavor))
                             {
-                                Ok(path) => self.set_toast(
-                                    format!("Saved WTF backup: {}", path.display()),
-                                    false,
-                                ),
+                                Ok(path) => {
+                                    self.wtf_backups = installer::list_wtf_backups();
+                                    self.set_toast(
+                                        format!("Saved WTF backup: {}", path.display()),
+                                        false,
+                                    );
+                                }
                                 Err(e) => self.set_toast(format!("Backup failed: {e}"), true),
                             }
                         }
                     });
+                });
+
+                ui.add_space(12.0);
+
+                // 2b. Browser `curseforge://` Protocol Handler
+                card_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("CurseForge Website Install Links (curseforge://)")
+                                .size(15.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        if self.uri_handler_registered {
+                            pill_badge(ui, "Registered", p.success, p.success_bg);
+                        } else {
+                            pill_badge(ui, "Not Registered", p.text_muted, p.bg_card_alt);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "When enabled, clicking Install on curseforge.com opens directly in WoWForge so you can pick the target WoW flavor and install in one click.",
+                        )
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let btn_label = if self.uri_handler_registered {
+                            "Unregister curseforge:// Handler"
+                        } else {
+                            "Register WoWForge for curseforge:// Links"
+                        };
+                        if pill_button(ui, p, btn_label, !self.uri_handler_registered, true)
+                            .clicked()
+                        {
+                            let next = !self.uri_handler_registered;
+                            match uri_handler::set_curseforge_uri_registered(next) {
+                                Ok(msg) => {
+                                    self.uri_handler_registered =
+                                        uri_handler::is_curseforge_uri_registered();
+                                    self.set_toast(msg, false);
+                                }
+                                Err(e) => self.set_toast(format!("{e}"), true),
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+
+                // 2c. Export / Import Addon List (Sync & Share)
+                card_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Sync & Share Addon List ({})",
+                                self.active_flavor.label()
+                            ))
+                            .size(15.0)
+                            .strong()
+                            .color(p.text_primary),
+                        );
+                        pill_badge(
+                            ui,
+                            &format!("{} addons", self.current_addons().len()),
+                            p.secondary,
+                            p.secondary_bg,
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Copy a compact WF1 share code or export JSON to replicate your addon list on another PC or share it with friends.",
+                        )
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if pill_button(ui, p, "Copy Share Code (WF1)", true, true).clicked() {
+                            let prof = profile_sync::build_profile_export(
+                                self.active_flavor,
+                                self.current_addons(),
+                            );
+                            match profile_sync::encode_share_code(&prof) {
+                                Ok(code) => {
+                                    ctx.copy_text(code);
+                                    self.set_toast(
+                                        format!(
+                                            "Copied {} ({} addons) share code to clipboard",
+                                            self.active_flavor.label(),
+                                            prof.addons.len()
+                                        ),
+                                        false,
+                                    );
+                                }
+                                Err(e) => self.set_toast(format!("Export failed: {e}"), true),
+                            }
+                        }
+                        if pill_button(ui, p, "Export JSON File", false, true).clicked() {
+                            let prof = profile_sync::build_profile_export(
+                                self.active_flavor,
+                                self.current_addons(),
+                            );
+                            match profile_sync::export_profile_json(&prof) {
+                                Ok(json) => {
+                                    let dir = self.config.effective_downloads_dir();
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    let stamp = chrono::Utc::now().format("%Y%m%d");
+                                    let dest = dir.join(format!(
+                                        "wowforge-{}-addons-{stamp}.json",
+                                        self.active_flavor.cli_name()
+                                    ));
+                                    match std::fs::write(&dest, json) {
+                                        Ok(()) => self.set_toast(
+                                            format!("Saved addon list to {}", dest.display()),
+                                            false,
+                                        ),
+                                        Err(e) => {
+                                            self.set_toast(format!("Write failed: {e}"), true)
+                                        }
+                                    }
+                                }
+                                Err(e) => self.set_toast(format!("Export failed: {e}"), true),
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let busy = self.busy_label.is_some();
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.profile_import_buf)
+                                .hint_text("Paste WF1:... share code or profile JSON to import into active flavor…")
+                                .desired_width(430.0)
+                                .margin(Margin::symmetric(10, 6)),
+                        );
+                        if pill_button(
+                            ui,
+                            p,
+                            "Import & Install Missing",
+                            false,
+                            !busy && !self.profile_import_buf.trim().is_empty(),
+                        )
+                        .clicked()
+                        {
+                            let raw = self.profile_import_buf.clone();
+                            self.profile_import_buf.clear();
+                            self.spawn_import_profile(self.active_flavor, raw, ctx.clone());
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+
+                // 2d. WTF Backups & Orphaned SavedVariables Manager
+                card_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("WTF Backups & Orphaned SavedVariables")
+                                .size(15.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        pill_badge(
+                            ui,
+                            &format!("{} backup(s)", self.wtf_backups.len()),
+                            p.secondary,
+                            p.secondary_bg,
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Restoring a backup or cleaning orphaned SavedVariables always creates an automatic safety backup of your current WTF/ folder first.",
+                        )
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(8.0);
+
+                    if self.wtf_backups.is_empty() {
+                        ui.label(
+                            RichText::new("No WTF backups yet — use 'Backup WTF/' above to create one.")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        let mut do_restore: Option<PathBuf> = None;
+                        let mut do_delete: Option<PathBuf> = None;
+                        let backups_snapshot = self.wtf_backups.clone();
+                        for b in backups_snapshot.iter().take(8) {
+                            let is_confirming = self.confirm_restore_path.as_ref() == Some(&b.path);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&b.file_name)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.1} MB · {}",
+                                        b.size_bytes as f64 / (1024.0 * 1024.0),
+                                        b.created_at
+                                            .with_timezone(&chrono::Local)
+                                            .format("%Y-%m-%d %H:%M")
+                                    ))
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if tinted_pill_button(
+                                        ui,
+                                        p,
+                                        "Delete",
+                                        p.danger,
+                                        p.danger_bg,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        do_delete = Some(b.path.clone());
+                                    }
+                                    if is_confirming {
+                                        if tinted_pill_button(
+                                            ui,
+                                            p,
+                                            &format!(
+                                                "Confirm Restore -> {}",
+                                                self.active_flavor.label()
+                                            ),
+                                            p.warning,
+                                            p.warning_bg,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            do_restore = Some(b.path.clone());
+                                            self.confirm_restore_path = None;
+                                        }
+                                    } else if tinted_pill_button(
+                                        ui,
+                                        p,
+                                        "Restore",
+                                        p.primary,
+                                        p.primary_bg,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.confirm_restore_path = Some(b.path.clone());
+                                    }
+                                });
+                            });
+                            ui.add_space(3.0);
+                        }
+                        if let Some(path) = do_delete {
+                            match installer::delete_wtf_backup(&path) {
+                                Ok(()) => {
+                                    self.wtf_backups = installer::list_wtf_backups();
+                                    self.set_toast("Deleted WTF backup archive", false);
+                                }
+                                Err(e) => self.set_toast(format!("Delete failed: {e}"), true),
+                            }
+                        }
+                        if let Some(path) = do_restore {
+                            match WoWForgeEngine::load()
+                                .and_then(|e| e.restore_wtf(self.active_flavor, &path))
+                            {
+                                Ok(safety) => {
+                                    self.wtf_backups = installer::list_wtf_backups();
+                                    let extra = safety
+                                        .map(|s| format!(" (safety backup: {})", s.file_name().unwrap_or_default().to_string_lossy()))
+                                        .unwrap_or_default();
+                                    self.set_toast(
+                                        format!(
+                                            "Restored {} WTF/{extra}",
+                                            self.active_flavor.label()
+                                        ),
+                                        false,
+                                    );
+                                }
+                                Err(e) => self.set_toast(format!("Restore failed: {e}"), true),
+                            }
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if pill_button(
+                            ui,
+                            p,
+                            &format!("Scan {} Orphaned SavedVariables", self.active_flavor.label()),
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            if let Ok(engine) = WoWForgeEngine::load() {
+                                self.orphaned_svs =
+                                    engine.scan_orphaned_saved_variables(self.active_flavor);
+                                self.selected_orphans.clear();
+                                self.orphans_scanned_flavor = Some(self.active_flavor);
+                                if self.orphaned_svs.is_empty() {
+                                    self.set_toast(
+                                        format!(
+                                            "No orphaned SavedVariables found in {}",
+                                            self.active_flavor.label()
+                                        ),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        if !self.orphaned_svs.is_empty() {
+                            if tinted_pill_button(
+                                ui,
+                                p,
+                                "Select All",
+                                p.text_secondary,
+                                p.bg_card_alt,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                for o in &self.orphaned_svs {
+                                    self.selected_orphans.insert(o.path.clone());
+                                }
+                            }
+                            if !self.selected_orphans.is_empty()
+                                && tinted_pill_button(
+                                    ui,
+                                    p,
+                                    &format!(
+                                        "Backup WTF & Clean ({})",
+                                        self.selected_orphans.len()
+                                    ),
+                                    p.danger,
+                                    p.danger_bg,
+                                    true,
+                                )
+                                .clicked()
+                            {
+                                let target_fl =
+                                    self.orphans_scanned_flavor.unwrap_or(self.active_flavor);
+                                let paths: Vec<PathBuf> =
+                                    self.selected_orphans.iter().cloned().collect();
+                                match WoWForgeEngine::load().and_then(|e| {
+                                    e.clean_orphaned_saved_variables(target_fl, &paths)
+                                }) {
+                                    Ok((removed, backup)) => {
+                                        self.wtf_backups = installer::list_wtf_backups();
+                                        self.orphaned_svs.retain(|o| !self.selected_orphans.contains(&o.path));
+                                        self.selected_orphans.clear();
+                                        self.set_toast(
+                                            format!(
+                                                "Cleaned {removed} SavedVariables file(s) (backed up to {})",
+                                                backup.file_name().unwrap_or_default().to_string_lossy()
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    Err(e) => self.set_toast(format!("Cleanup failed: {e}"), true),
+                                }
+                            }
+                        }
+                    });
+
+                    if !self.orphaned_svs.is_empty() {
+                        ui.add_space(6.0);
+                        let snapshot = self.orphaned_svs.clone();
+                        for o in snapshot.iter().take(20) {
+                            let mut checked = self.selected_orphans.contains(&o.path);
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked {
+                                        self.selected_orphans.insert(o.path.clone());
+                                    } else {
+                                        self.selected_orphans.remove(&o.path);
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(&o.base_name)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · {:.1} KB",
+                                        o.rel_path,
+                                        o.size_bytes as f64 / 1024.0
+                                    ))
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                                );
+                            });
+                        }
+                        if snapshot.len() > 20 {
+                            ui.label(
+                                RichText::new(format!("…and {} more orphaned files", snapshot.len() - 20))
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                            );
+                        }
+                    }
                 });
 
                 ui.add_space(12.0);
@@ -2756,10 +3670,18 @@ impl WoWForgeApp {
 }
 
 fn is_tray_service_active() -> bool {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         Command::new("systemctl")
             .args(["--user", "is-active", "--quiet", "wowforge-tray.service"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("pgrep")
+            .args(["-x", "wowforge-tray"])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
@@ -2782,12 +3704,26 @@ fn is_tray_service_active() -> bool {
 }
 
 fn toggle_tray_service(currently_running: bool) {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let action = if currently_running { "stop" } else { "start" };
         let _ = Command::new("systemctl")
             .args(["--user", action, "wowforge-tray.service"])
             .status();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if currently_running {
+            let _ = Command::new("pkill").args(["-x", "wowforge-tray"]).status();
+        } else {
+            let exe = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("wowforge-tray")))
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "wowforge-tray".into());
+            let _ = Command::new(exe).spawn();
+        }
     }
     #[cfg(windows)]
     {
@@ -2928,6 +3864,20 @@ fn build_window_icon() -> egui::IconData {
 
 fn main() -> eframe::Result<()> {
     self_update::cleanup_old_binaries();
+
+    let incoming_uri = std::env::args()
+        .skip(1)
+        .find(|arg| arg.trim().to_ascii_lowercase().starts_with("curseforge://"));
+
+    // If a WoWForge UI window is already open, hand the `curseforge://` link off to it and exit
+    if let Some(ref uri) = incoming_uri {
+        if uri_handler::is_other_ui_alive() {
+            if uri_handler::enqueue_pending_uri(uri).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+
     let start_tab = std::env::args()
         .skip(1)
         .find_map(|arg| match arg.as_str() {
@@ -2957,6 +3907,13 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "WoWForge",
         options,
-        Box::new(move |cc| Ok(Box::new(WoWForgeApp::new(cc, start_tab, palette_override)))),
+        Box::new(move |cc| {
+            Ok(Box::new(WoWForgeApp::new(
+                cc,
+                start_tab,
+                palette_override,
+                incoming_uri,
+            )))
+        }),
     )
 }

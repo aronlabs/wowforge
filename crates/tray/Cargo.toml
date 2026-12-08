@@ -15,7 +15,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 wowforge-core = { path = "../core" }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.3"
 
 [target.'cfg(windows)'.dependencies]

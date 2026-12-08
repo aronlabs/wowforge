@@ -4956,7 +4956,7 @@ dependencies = [
 
 [[package]]
 name = "wowforge-cli"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4967,7 +4967,7 @@ dependencies = [
 
 [[package]]
 name = "wowforge-core"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4986,7 +4986,7 @@ dependencies = [
 
 [[package]]
 name = "wowforge-tray"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "ksni",
@@ -5000,7 +5000,7 @@ dependencies = [
 
 [[package]]
 name = "wowforge-ui"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
