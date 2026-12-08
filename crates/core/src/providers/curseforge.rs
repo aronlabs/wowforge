@@ -119,6 +119,7 @@ impl<'a> CurseForgeClient<'a> {
             .get(&url)
             .header("x-api-key", self.api_key.trim())
             .header("Accept", "application/json")
+            .header("User-Agent", format!("wowforge/{}", crate::self_update::CURRENT_VERSION))
             .send()
             .await
             .context("Failed to reach api.curseforge.com")?;
@@ -142,6 +143,7 @@ impl<'a> CurseForgeClient<'a> {
                 .post(&url)
                 .header("x-api-key", self.api_key.trim())
                 .header("Accept", "application/json")
+                .header("User-Agent", format!("wowforge/{}", crate::self_update::CURRENT_VERSION))
                 .json(&ModsBatchBody { mod_ids: chunk })
                 .send()
                 .await
@@ -171,6 +173,7 @@ impl<'a> CurseForgeClient<'a> {
             .get(&url)
             .header("x-api-key", self.api_key.trim())
             .header("Accept", "application/json")
+            .header("User-Agent", format!("wowforge/{}", crate::self_update::CURRENT_VERSION))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -194,6 +197,7 @@ impl<'a> CurseForgeClient<'a> {
             .post(&url)
             .header("x-api-key", self.api_key.trim())
             .header("Accept", "application/json")
+            .header("User-Agent", format!("wowforge/{}", crate::self_update::CURRENT_VERSION))
             .json(&FingerprintsBody {
                 fingerprints: hashes,
             })
@@ -217,6 +221,7 @@ impl<'a> CurseForgeClient<'a> {
             .get(&url)
             .header("x-api-key", self.api_key.trim())
             .header("Accept", "application/json")
+            .header("User-Agent", format!("wowforge/{}", crate::self_update::CURRENT_VERSION))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -241,6 +246,7 @@ impl<'a> CurseForgeClient<'a> {
             .get(format!("{CF_BASE}/mods/search"))
             .header("x-api-key", self.api_key.trim())
             .header("Accept", "application/json")
+            .header("User-Agent", format!("wowforge/{}", crate::self_update::CURRENT_VERSION))
             .query(&[
                 ("gameId", WOW_GAME_ID.to_string()),
                 ("classId", WOW_ADDONS_CLASS_ID.to_string()),

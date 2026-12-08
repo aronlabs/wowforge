@@ -430,7 +430,11 @@ impl WoWForgeApp {
         let tx = self.tx.clone();
         self.busy_label = Some("Testing CurseForge API key…".into());
         self.rt.spawn(async move {
-            let client = reqwest::Client::new();
+            let client = reqwest::Client::builder()
+                .user_agent(format!("wowforge/{}", self_update::CURRENT_VERSION))
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
             let cf = CurseForgeClient::new(&client, &key);
             let res = cf
                 .test_key()
