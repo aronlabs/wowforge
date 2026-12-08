@@ -4,6 +4,8 @@
 
 ## v0.4.0 — 2026-12-08
 
+> **Upstream credit:** The Battle.net `product.db` schema, BigWigs `release.json` parsing, patch-version mismatch guard, flavor-aware `.toc` / `X-Part-Of` rules, Raider.IO client detection, per-provider circuit breaker, author funding links, and generated in-game companion addon design are Rust ports of features authored by [@jliddev](https://github.com/jliddev) and WowUp LLC in [WowUp](https://github.com/WowUp/WowUp) (GPL-3.0).
+
 ### Added
 - **GitHub `release.json` parsing & rate-limit handling:**
   - Parses BigWigsMods/packager `release.json` assets on GitHub Releases for exact flavor (`mainline`, `forever`, `classic`, `bcc`, `mists`, `cata`, `wrath`), non-`nolib`, and target `## Interface:` matching before falling back to filename heuristics.

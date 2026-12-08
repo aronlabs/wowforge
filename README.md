@@ -3,6 +3,8 @@
 A fast, lightweight, native Rust World of Warcraft addon manager for **Linux (Wayland & X11)**, **Windows (10/11)**, and **macOS (Apple Silicon)** — built as a clean drop-in replacement for heavy Electron addon managers.
 
 > **Early-stage note:** WoWForge is still very early and worked on in my free time — please do not expect constant updates.
+>
+> **Upstream credit:** Several features in WoWForge — including the Battle.net `product.db` protobuf decoder schema, BigWigs `release.json` GitHub release handling, patch-version mismatch guard, flavor-aware `.toc` / `X-Part-Of` grouping rules, Raider.IO desktop client detection, per-provider circuit breaker, and the generated in-game companion addon pattern — are Rust ports of designs authored by **[@jliddev](https://github.com/jliddev)** and **WowUp LLC** in **[WowUp](https://github.com/WowUp/WowUp)** (GPL-3.0).
 
 - **~6 MB RAM** background tray daemon (`wowforge-tray`) vs. ~800 MB–1.2 GB for Electron managers
 - **0 MB UI RAM** when the window is closed (`wowforge-ui` runs purely on-demand)
@@ -102,6 +104,10 @@ wowforge-cli register-uri
 wowforge-cli backup-wtf --flavor retail
 wowforge-cli clean-saved-vars --flavor retail
 ```
+
+## Credits
+
+* **[WowUp](https://github.com/WowUp/WowUp)** (GPL-3.0), authored by **[@jliddev](https://github.com/jliddev)** and **WowUp LLC** (with contributors) — WoWForge's Battle.net `product.db` protobuf schema, BigWigs `release.json` parsing, patch-version mismatch guard, flavor-aware `.toc` and `X-Part-Of` grouping rules, Raider.IO desktop client detection, per-provider circuit breaker, author funding links, and generated in-game companion addon design ([WowUp.Addon](https://github.com/WowUp/WowUp.Addon)) are Rust ports of features authored in WowUp.
 
 ## License
 
